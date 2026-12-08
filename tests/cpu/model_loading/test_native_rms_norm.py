@@ -27,9 +27,19 @@ from halo.model_loading.liger.fused_modules import (
     fused_gated_rms_norm_forward,
     native_rms_norm_forward,
 )
+from tests.common.liger_appliers import build_rms_norm
 from tests.common.models import TINY_LAGUNA_CONFIG, TINY_QWEN35_MOE_CONFIG
 
 NativeNorm = _native_rms_norm_class(Gemma4RMSNorm, casting_mode="gemma")
+
+NATIVE_SPECS = [spec for spec in LIGER_FAMILY_SPECS if spec.rms_norm_kernel == "native"]
+# Every weightless class a native spec names, Inkling 2's and Inkling-2-Mini's `UnweightedRMSNorm` among them.
+WEIGHTLESS_NORMS = [
+    (spec, name)
+    for spec in NATIVE_SPECS
+    for name in spec.rms_norm
+    if not list(build_rms_norm(getattr(importlib.import_module(spec.modeling_module), name), 96, 1e-6).parameters())
+]
 
 
 @pytest.mark.parametrize("with_scale", [True, False])
@@ -114,11 +124,10 @@ def test_the_casting_mode_is_observable_in_bf16():
     assert llama_mismatch < gemma_mismatch, (llama_mismatch, gemma_mismatch)
 
 
-@pytest.mark.parametrize(
-    "spec", [s for s in LIGER_FAMILY_SPECS if s.rms_norm_kernel == "native"], ids=lambda s: s.model_types[0]
-)
+@pytest.mark.parametrize("spec", NATIVE_SPECS, ids=lambda s: s.model_types[0])
 def test_the_applier_installs_each_familys_casting_mode(spec):
-    """Runs on a stand-in for the modeling module, leaving transformers' classes untouched."""
+    """Runs on a stand-in for the modeling module, leaving transformers' classes untouched. A weightless norm has no
+    multiply for the mode to place, so it is checked on its own below."""
     module = importlib.import_module(spec.modeling_module)
     staged = SimpleNamespace(__name__=module.__name__, **{name: getattr(module, name) for name in spec.rms_norm})
     apply_fused_modules(staged, spec, {"rms_norm": True})
@@ -127,6 +136,8 @@ def test_the_applier_installs_each_familys_casting_mode(spec):
     x = (torch.randn(64, 96) * 3).to(torch.bfloat16)
     for name in spec.rms_norm:
         eager_cls = getattr(module, name)
+        if (spec, name) in WEIGHTLESS_NORMS:
+            continue
         eager = eager_cls(96, 1e-6).to(torch.bfloat16)
         installed = getattr(staged, name)(96, 1e-6).to(torch.bfloat16)
         other = _native_rms_norm_class(eager_cls, casting_mode=other_mode)(96, 1e-6).to(torch.bfloat16)
@@ -142,6 +153,43 @@ def test_the_applier_installs_each_familys_casting_mode(spec):
             f"{name}: the installed {spec.rms_norm_casting_mode!r} mode mismatches the eager norm on "
             f"{installed_mismatch:.1%} of outputs, the {other_mode!r} mode on {other_mismatch:.1%}"
         )
+
+
+def test_inkling2s_weightless_norms_run_natively():
+    """Their eager chain of fp32 ops is a measured share of an Inkling-2-Mini step, and nothing else fuses it."""
+    names = {name for _, name in WEIGHTLESS_NORMS}
+    assert {"Inkling2UnweightedRMSNorm", "Inkling2LoopUnweightedRMSNorm"} <= names, names
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(("spec", "name"), WEIGHTLESS_NORMS, ids=[name for _, name in WEIGHTLESS_NORMS])
+def test_a_weightless_norm_runs_natively_at_the_eager_numerics(spec, name, dtype):
+    """Both the class swap and the instance patch. An epsilon of the activations' own scale fails a kernel that drops
+    it; bf16 agrees to one rounding of the same fp32 result."""
+    module = importlib.import_module(spec.modeling_module)
+    staged = SimpleNamespace(__name__=module.__name__, **{other: getattr(module, other) for other in spec.rms_norm})
+    apply_fused_modules(staged, spec, {"rms_norm": True})
+    eager = build_rms_norm(getattr(module, name), 96, 0.5)
+    swapped = build_rms_norm(getattr(staged, name), 96, 0.5)
+    bound = build_rms_norm(getattr(module, name), 96, 0.5)
+    apply_fused_modules_to_model(bound, spec, {"rms_norm": True})
+    assert type(swapped).forward is native_rms_norm_forward, f"{name}: the applier installed no native norm"
+    assert bound.forward.func is native_rms_norm_forward, f"{name}: the instance patch bound no native norm"
+    torch.manual_seed(0)
+    x = torch.randn(5, 7, 96).to(dtype)
+    grad = torch.randn(5, 7, 96).to(dtype)
+    tol = {"rtol": 1e-6, "atol": 1e-6} if dtype == torch.float32 else {"rtol": 8e-3, "atol": 8e-3}
+    reference = None
+    for norm in (eager, swapped, bound):
+        xi = x.clone().requires_grad_()
+        out = norm(xi)
+        out.backward(grad)
+        assert out.dtype == xi.grad.dtype == dtype
+        if reference is None:
+            reference = out.detach(), xi.grad
+            continue
+        torch.testing.assert_close(out.detach(), reference[0], **tol)
+        torch.testing.assert_close(xi.grad, reference[1], **tol)
 
 
 def _spec(model_type: str):

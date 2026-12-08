@@ -24,7 +24,7 @@ from halo.model_loading.liger.fused_modules import _bridge_gated_norm
 from halo.models.head_transform import resolve_head_transform_spec
 from halo.models.moe.family_specs import moe_model_types
 from halo.models.moe.router_logits import honors_router_logits_flag
-from tests.common.liger_appliers import liger_applier
+from tests.common.liger_appliers import build_rms_norm, liger_applier
 from tests.common.repo import probe_findings
 
 NATIVE_SPECS = [spec for spec in LIGER_FAMILY_SPECS if spec.modeling_module]
@@ -200,15 +200,15 @@ def test_every_declared_class_exists(subtests):
 @pytest.mark.parametrize("spec", NATIVE_SPECS, ids=lambda s: s.model_types[0])
 def test_declared_norms_are_what_the_chosen_liger_variant_computes(spec, dtype):
     """bf16 pins ``casting_mode``: the modes differ only in whether the multiply precedes the cast back, so in fp32
-    they are bit-identical."""
+    they are bit-identical. A weightless norm is the function at a unit weight."""
     module = importlib.import_module(spec.modeling_module)
     torch.manual_seed(0)
     x = torch.randn(3, 5, 16, dtype=dtype)
     tolerance = 1e-6 if dtype == torch.float32 else 1e-2
     for name in spec.rms_norm:
-        norm = getattr(module, name)(16, 1e-5).to(dtype)
-        norm.weight.data.normal_()
-        reference = _liger_rms_norm_reference(x, norm.weight, 1e-5, spec.rms_norm_offset, spec.rms_norm_casting_mode)
+        norm = build_rms_norm(getattr(module, name), 16, 1e-5).to(dtype)
+        weight = norm.weight.data.normal_() if list(norm.parameters()) else torch.ones(16, dtype=dtype)
+        reference = _liger_rms_norm_reference(x, weight, 1e-5, spec.rms_norm_offset, spec.rms_norm_casting_mode)
         assert torch.allclose(norm(x), reference, atol=tolerance), (
             f"{name} is not what LigerRMSNorm(offset={spec.rms_norm_offset}, "
             f"casting_mode={spec.rms_norm_casting_mode!r}) computes in {dtype} — the swap would "

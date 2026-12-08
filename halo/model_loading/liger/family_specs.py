@@ -24,8 +24,9 @@ class LigerFamilySpec:
 
     model_types: tuple[str, ...]
     modeling_module: str = ""
-    # Exactly Liger's `(offset + w) * x * rsqrt(mean(x²) + eps)`. Weightless, grouped, gated or mean-subtracting norms
-    # must not be listed, since LigerRMSNorm cannot express them and the swap would change the numerics.
+    # Exactly Liger's `(offset + w) * x * rsqrt(mean(x²) + eps)`. Grouped, gated or mean-subtracting norms must not be
+    # listed, since neither kernel expresses them and the swap would change the numerics; a weightless class (one with
+    # no parameters) only under the native kernel.
     rms_norm: tuple[str, ...] = ()
     # "llama" upcasts x to fp32 and casts back before the weight multiply; "gemma" keeps the weight
     # multiply in fp32. `offset` is the constant added to the weight (Gemma-style `(1 + w)`).
@@ -285,20 +286,21 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         rms_norm=("InklingRMSNorm",),
     ),
     # Inkling 2. The norm multiplies its weight in fp32 before the cast back, Gemma's mode; `Inkling2UnweightedRMSNorm`
-    # carries no weight and multiplies in the input dtype. `Inkling2SoftcappedSwiGLU` softcaps the gate factor and up
-    # half, and positions enter as learned relative logits, so there is no rotary.
+    # (the q norm, the attention residuals' and the message gate's) carries no weight and normalizes in fp32 before the
+    # cast back. `Inkling2SoftcappedSwiGLU` softcaps the gate factor and up half, and positions enter as learned
+    # relative logits, so there is no rotary.
     LigerFamilySpec(
         model_types=("inkling2_text", "inkling2"),
         modeling_module="transformers.models.inkling2.modeling_inkling2",
-        rms_norm=("Inkling2RMSNorm",),
+        rms_norm=("Inkling2RMSNorm", "Inkling2UnweightedRMSNorm"),
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
     ),
-    # Inkling-2-Mini: transformers' copies of Inkling 2's classes, the same norm.
+    # Inkling-2-Mini: transformers' copies of Inkling 2's classes, the same norms.
     LigerFamilySpec(
         model_types=("inkling2_loop_text", "inkling2_loop"),
         modeling_module="transformers.models.inkling2_loop.modeling_inkling2_loop",
-        rms_norm=("Inkling2LoopRMSNorm",),
+        rms_norm=("Inkling2LoopRMSNorm", "Inkling2LoopUnweightedRMSNorm"),
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
     ),

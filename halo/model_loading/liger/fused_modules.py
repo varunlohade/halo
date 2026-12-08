@@ -77,8 +77,9 @@ def _norm_epsilon(module: nn.Module) -> float:
 
 def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     """``x * rsqrt(mean(x²) + eps) * w`` through torch's fused kernel. Gemma mode multiplies the weight inside it in
-    fp32; llama mode casts the normalized activations back first and multiplies in the activation dtype."""
-    weight = self.weight if getattr(self, "with_scale", True) else None
+    fp32; llama mode casts the normalized activations back first and multiplies in the activation dtype. A module with
+    no parameters is weightless, and both modes then normalize in fp32 and cast back once."""
+    weight = self.weight if getattr(self, "with_scale", True) and self._parameters else None
     shape, eps = (hidden_states.shape[-1],), _norm_epsilon(self)
     if self.native_rms_casting_mode == "llama":
         normed = torch.nn.functional.rms_norm(hidden_states, shape, None, eps)

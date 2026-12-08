@@ -20,7 +20,7 @@ from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from tests.common.ep_reference import compare_grad, ep_layers
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.liger_appliers import liger_applier
+from tests.common.liger_appliers import build_rms_norm, liger_applier
 from tests.common.models import (
     TINY_COHERE2_MOE_CONFIG,
     TINY_GLM4_MOE_LITE_CONFIG,
@@ -117,10 +117,12 @@ def _check_norms(spec, originals, device) -> None:
         assert patched is not original, f"{name} was not swapped"
         for dtype, tol in ((torch.float32, TOL_FP32), (torch.bfloat16, TOL_BF16)):
             torch.manual_seed(SEED)
-            reference_norm = original(HIDDEN, NORM_EPS).to(device=device, dtype=dtype)
-            reference_norm.weight.data.normal_()
-            patched_norm = patched(HIDDEN, NORM_EPS).to(device=device, dtype=dtype)
-            patched_norm.weight.data.copy_(reference_norm.weight.data)
+            reference_norm = build_rms_norm(original, HIDDEN, NORM_EPS).to(device=device, dtype=dtype)
+            patched_norm = build_rms_norm(patched, HIDDEN, NORM_EPS).to(device=device, dtype=dtype)
+            for reference_param, patched_param in zip(
+                reference_norm.parameters(), patched_norm.parameters(), strict=True
+            ):
+                patched_param.data.copy_(reference_param.data.normal_())
             x = torch.randn(BATCH, SEQ, HIDDEN, device=device, dtype=dtype)
             _compare(f"{name}[{dtype}]", _fwd_bwd(reference_norm, x), _fwd_bwd(patched_norm, x), tol)
             # Strided, as Laguna's hub modeling code normalizes q/k per head after the head transpose.
