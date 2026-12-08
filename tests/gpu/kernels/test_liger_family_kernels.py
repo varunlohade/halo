@@ -84,7 +84,13 @@ def _fwd_bwd(module, x: torch.Tensor):
     module.zero_grad(set_to_none=True)
     x = x.clone().requires_grad_(True)
     out = module(x)
-    out.float().pow(2).sum().backward()
+    if any(True for _ in module.parameters()):
+        out.float().pow(2).sum().backward()
+    else:
+        # A weightless norm's sum(out²) is H per row whatever x is, so its dx is rounding noise that no relative error
+        # can judge; a fixed upstream gradient gives dx its real scale.
+        dy = torch.randn(out.shape, generator=torch.Generator().manual_seed(SEED)).to(out)
+        out.backward(dy)
     return out.detach(), x.grad, [p.grad for p in module.parameters()]
 
 
