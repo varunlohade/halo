@@ -49,4 +49,4 @@ The smallest gain is at seq 1k, batch 1, where the step is bound by kernel launc
 
 ## Acknowledgment
 
-- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD -->
+- Rules read and accepted by: @varunlohade, 2026-12-09
