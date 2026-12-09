@@ -23,7 +23,7 @@ schema: 1
 #   optimization    opt-<model>   make Halo train that model faster or with less memory
 #   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
 # The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
-track: ""
+track: "opt-inkling"
 
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
@@ -31,10 +31,10 @@ track: ""
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Three fused Triton kernels for Inkling-2-Mini: weightless RMSNorm, softcapped SwiGLU and the block attention residuals"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "Inkling-2-Mini LoRA SFT on one GPU spent much of its step in long chains of small fp32 elementwise ops. Three changes, all inside Inkling's own files and new kernel files, run them as fused Triton kernels with the same maths: (1) the weightless RMSNorm (q norm, attention-residual and message-gate norms) goes through Halo's native RMSNorm kernel instead of eager fp32 ops; (2) the experts' softcapped SwiGLU runs as one kernel pair (halo/kernels/softcapped_glu.py), installed as the module's forward, so the expert layer picks it up with no change to shared code; (3) the block and message attention residuals run as one kernel pair (halo/kernels/block_residual.py) that reads the states in place and recomputes their norm in the backward, with no stacked fp32 copies. No path in .github/sensitive-paths changes. Each kernel has a switch (HALO_FUSED_SOFTCAPPED_GLU, HALO_FUSED_BLOCK_RESIDUAL) and CPU and GPU tests against the upstream maths."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,11 +54,11 @@ base_commit: "d18283633f241412d888c2d9a3c3858698be38bd"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
+  command: "python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 8192x1"       # ONE command that reproduces your result
+  config: "scripts/benchmarks/reference/configs/inkling2-mini-sft-lora-1gpu.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  hardware: "H200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+  minutes: 10     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +68,73 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  metric: tokens per second per GPU, geometric mean over the reference row's points
+  unit: tokens/s/GPU
+  repeats: 3
+  seed: 42
+  baseline: 2448.9
+  value: 3242.2
+  conditions: 'reference row inkling2-mini-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
+    warm-up launch per side, 3 interleaved repeats per side, base d18283633f241412d888c2d9a3c3858698be38bd, gain 1.3239 (+32.39%):
+    the geometric mean of the speedups of the 9 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
+    seq 32k, batch 1 does not fit on the base and head; seq 32k, largest batch that fits (1) does not fit on the base and
+    head. Checks passed on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated
+    GiB, base/head: seq 1k, batch 1 53.6/52.7; seq 1k, largest batch that fits (16) 119.2/104.5; seq 2k, batch 1 58.0/56.2;
+    seq 2k, largest batch that fits (8) 119.2/104.5; seq 4k, batch 1 66.7/63.1; seq 4k, largest batch that fits (5) 136.6/118.3;
+    seq 8k, batch 1 84.2/76.9; seq 8k, largest batch that fits (2) 119.2/104.5; seq 16k, batch 1 119.2/104.5; seq 16k, largest
+    batch that fits (1) 119.2/104.5; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch
+    to the end of step 1, base/head: seq 1k, batch 1 45.7/45.6; seq 1k, largest batch that fits (16) 51.1/49.3; seq 2k, batch
+    1 45.8/45.6; seq 2k, largest batch that fits (8) 51.2/48.6; seq 4k, batch 1 45.6/44.8; seq 4k, largest batch that fits
+    (5) 51.3/49.1; seq 8k, batch 1 47.3/46.1; seq 8k, largest batch that fits (2) 50.0/48.4; seq 16k, batch 1 50.4/48.5; seq
+    16k, largest batch that fits (1) 50.4/48.5; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds
+    from launch to the start of the measured window, base/head: seq 1k, batch 1 49.2/48.9; seq 1k, largest batch that fits
+    (16) 75.3/66.9; seq 2k, batch 1 49.6/48.8; seq 2k, largest batch that fits (8) 74.0/64.9; seq 4k, batch 1 51.7/49.1; seq
+    4k, largest batch that fits (5) 80.2/69.2; seq 8k, batch 1 59.2/54.7; seq 8k, largest batch that fits (2) 73.2/65.2; seq
+    16k, batch 1 75.4/67.1; seq 16k, largest batch that fits (1) 75.4/67.1; seq 32k, batch 1 -/-; seq 32k, largest batch that
+    fits (1) -/-. Step-1 gradient norm, the base''s median and range and the head''s median, printed and not judged: seq 1k,
+    batch 1 0.5 (0.5 to 0.5)/0.5; seq 1k, largest batch that fits (16) 0.3 (0.3 to 0.3)/0.3; seq 2k, batch 1 0.4 (0.4 to 0.4)/0.4;
+    seq 2k, largest batch that fits (8) 0.2 (0.2 to 0.2)/0.2; seq 4k, batch 1 0.3 (0.3 to 0.3)/0.3; seq 4k, largest batch
+    that fits (5) 0.2 (0.2 to 0.2)/0.2; seq 8k, batch 1 0.2 (0.2 to 0.2)/0.2; seq 8k, largest batch that fits (2) 0.2 (0.2
+    to 0.2)/0.2; seq 16k, batch 1 0.2 (0.2 to 0.2)/0.2; seq 16k, largest batch that fits (1) 0.2 (0.2 to 0.2)/0.2; seq 32k,
+    batch 1 - (- to -)/-; seq 32k, largest batch that fits (1) - (- to -)/-. The update record, printed and not judged: the
+    fewest parameters an optimizer step ran over while they held a gradient, base/head, and whether every repeat''s optimizer
+    steps matched the first base repeat''s: seq 1k, batch 1 240/240, as the first base repeat; seq 1k, largest batch that
+    fits (16) 240/240, as the first base repeat; seq 2k, batch 1 240/240, as the first base repeat; seq 2k, largest batch
+    that fits (8) 240/240, as the first base repeat; seq 4k, batch 1 240/240, as the first base repeat; seq 4k, largest batch
+    that fits (5) 240/240, as the first base repeat; seq 8k, batch 1 240/240, as the first base repeat; seq 8k, largest batch
+    that fits (2) 240/240, as the first base repeat; seq 16k, batch 1 240/240, as the first base repeat; seq 16k, largest
+    batch that fits (1) 240/240, as the first base repeat.'
+  points:
+  - label: seq 1k, batch 1
+    baseline: 1166.7
+    value: 1289.3
+  - label: seq 1k, largest batch that fits (16)
+    baseline: 2709.0
+    value: 3716.1
+  - label: seq 2k, batch 1
+    baseline: 2208.1
+    value: 2525.7
+  - label: seq 2k, largest batch that fits (8)
+    baseline: 2873.4
+    value: 4024.3
+  - label: seq 4k, batch 1
+    baseline: 2681.5
+    value: 3766.1
+  - label: seq 4k, largest batch that fits (5)
+    baseline: 2905.9
+    value: 4079.7
+  - label: seq 8k, batch 1
+    baseline: 2747.2
+    value: 3815.4
+  - label: seq 8k, largest batch that fits (2)
+    baseline: 2820.1
+    value: 3919.2
+  - label: seq 16k, batch 1
+    baseline: 2616.5
+    value: 3537.6
+  - label: seq 16k, largest batch that fits (1)
+    baseline: 2616.5
+    value: 3537.6
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -89,12 +144,12 @@ optimization:
   # A reference row gives it (README, "Measuring an optimization").
   # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
   # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
-  category: ""
+  category: "sft-step-time"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: ""
-  subset: ""
-  dataset_reason: ""
+  dataset: "HuggingFaceH4/ultrachat_200k"
+  subset: "train_sft"
+  dataset_reason: "The reference row trains on the data of the recipe it derives from, which FineWeb's raw text cannot replace."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -155,11 +210,12 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+artifacts: ["competition/result.json"]       # paths with logs, traces or profiles
+agents:             # coding agents used
+  - {name: "Claude Code", model: "claude-opus-5-5"}
+notes: "run.minutes is an estimate for one measure launch from an empty cache (the 52.8 GB model download, the data build and one launch); the full compare.py run that produced the result took 179 minutes on one H200."           # free form: anything else the judges should know
+limitations: "Smallest gain at seq 1k, batch 1 (1.105x), where step time is bound by kernel launches on the CPU rather than by GPU work. seq 32k does not fit on one H200 on either side. The kernels are CUDA-only; CPU runs keep upstream's ops. Measured on H200 only; Blackwell and RTX 6000 PRO were not tested. The multi-GPU EP path picks up the SwiGLU kernel through the same module forward, but no multi-GPU row was measured."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra: {model: "thinkingmachines/Inkling-2-Mini", reference_row: "inkling2-mini-sft-lora-1gpu"}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
