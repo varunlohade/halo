@@ -217,19 +217,23 @@ def _bwd_kernel(
             qt = tl.load(q_ptr + qs[:, None] * hidden + cols[None, :], mask=tmask, other=0.0)
             dn = tl.sum(w[:, None] * do + scale * ds[:, None] * qt, 0)
             dx = r * (dn - x * r * ndn / hidden)
+            # Each branch stores through its own pointer: the blocks and the partial state may differ in dtype.
             if j < n_blocks:
-                dst = dblocks_ptr + row * stride_dbr + j * stride_dbn + cols
-                tl.store(dst, dx.to(dst.dtype.element_ty), mask=cmask)
+                tl.store(
+                    dblocks_ptr + row * stride_dbr + j * stride_dbn + cols,
+                    dx.to(dblocks_ptr.dtype.element_ty),
+                    mask=cmask,
+                )
             else:
-                dst = dpartial_ptr + row * stride_dpr + cols
-                tl.store(dst, dx.to(dst.dtype.element_ty), mask=cmask)
+                tl.store(dpartial_ptr + row * stride_dpr + cols, dx.to(dpartial_ptr.dtype.element_ty), mask=cmask)
 
 
 def _rows(blocks: torch.Tensor, partial: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """``[R, N, H]`` and ``[R, H]`` views with unit column stride, copied only when the columns are strided."""
     hidden = partial.shape[-1]
-    blocks3d = blocks.reshape(-1, blocks.shape[-2], hidden)
     partial2d = partial.reshape(-1, hidden)
+    # The row count comes from the partial state: with no block yet, ``-1`` cannot be inferred from an empty tensor.
+    blocks3d = blocks.reshape(partial2d.shape[0], blocks.shape[-2], hidden)
     if blocks3d.stride(-1) != 1:
         blocks3d = blocks3d.contiguous()
     if partial2d.stride(-1) != 1:
