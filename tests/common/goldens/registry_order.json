@@ -742,7 +742,8 @@
    ],
    "modeling_module": "transformers.models.inkling2.modeling_inkling2",
    "rms_norm": [
-    "Inkling2RMSNorm"
+    "Inkling2RMSNorm",
+    "Inkling2UnweightedRMSNorm"
    ],
    "rms_norm_casting_mode": "gemma",
    "rms_norm_offset": 0.0,
@@ -765,7 +766,8 @@
    ],
    "modeling_module": "transformers.models.inkling2_loop.modeling_inkling2_loop",
    "rms_norm": [
-    "Inkling2LoopRMSNorm"
+    "Inkling2LoopRMSNorm",
+    "Inkling2LoopUnweightedRMSNorm"
    ],
    "rms_norm_casting_mode": "gemma",
    "rms_norm_offset": 0.0,

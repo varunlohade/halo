@@ -1,12 +1,6 @@
-"""Inkling 2's block and message attention residuals as one Triton kernel pair, CUDA only.
-
-Each position's ``Q`` queries attend over its ``N`` block states and its partial block state: every state is
-RMS-normalized without a weight, scored against each query, softmaxed over the states and summed. The eager form
-stacks the states into a new fp32 ``[..., N + 1, H]`` tensor, normalizes it into a second one, and keeps both, the
-softmax and the matmul inputs for the backward. Here one program per position reads the states where they lie, keeps
-only an fp32 norm scale and logit per state and the output, and the backward recomputes the normalized states from the
-inputs. Every reduction over a row stays in its program, with no atomic, so a run is repeatable.
-
+"""Inkling 2's block and message attention residuals as one Triton kernel pair, CUDA only. One program per position
+reads the states where they lie and keeps only an fp32 norm scale and logit per state, with no stacked fp32 copy; the
+backward recomputes the normalized states, and every row reduction stays in its program, so a run is repeatable.
 ``HALO_FUSED_BLOCK_RESIDUAL=0`` runs the eager form on CUDA too."""
 
 from __future__ import annotations

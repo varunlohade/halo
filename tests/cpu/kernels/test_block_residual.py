@@ -11,8 +11,6 @@ from transformers.models.inkling2.modeling_inkling2 import Inkling2BlockAttentio
 from halo.kernels.block_residual import block_residual_closed_form, block_residual_eager
 from tests.common.numerics import max_abs_rel_err
 
-pytestmark = pytest.mark.cpu
-
 EPS = 1e-6
 # Both sides run in fp32, as upstream does: ~10x their measured worst disagreement (2.4e-6), and far below a gradient
 # missing the logits' term (~1e-1).
@@ -67,4 +65,4 @@ def test_the_check_sees_a_dropped_logits_term():
 
 
 if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-q"]))
+    raise SystemExit(pytest.main([__file__, "-v"]))

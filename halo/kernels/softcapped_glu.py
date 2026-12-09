@@ -1,9 +1,7 @@
-"""Inkling 2's softcapped SwiGLU, ``tanh(g/c_g)*c_g * sigmoid(g) * tanh(u/c_u)*c_u``, as one Triton kernel pair.
-
-Upstream runs it as eight elementwise torch ops over fp32 copies of ``gate`` and ``up``. The pair reads the two halves
-once, computes in fp32 registers and writes the result in the input dtype, and the backward rebuilds the tanhs and the
-sigmoid from the saved inputs, so nothing but ``gate`` and ``up`` is kept for it. The Inkling family patch installs it
-as the ``forward`` of the upstream module, so every caller of ``act_fn`` (the expert layer's latch included) runs it."""
+"""Inkling 2's softcapped SwiGLU, ``tanh(g/c_g)*c_g * sigmoid(g) * tanh(u/c_u)*c_u``, as one Triton kernel pair. It
+reads ``gate`` and ``up`` once, computes in fp32 registers and casts once; the backward rebuilds the tanhs and the
+sigmoid from the saved inputs. The family patch installs it as the upstream module's ``forward``, so every caller of
+``act_fn`` runs it. ``HALO_FUSED_SOFTCAPPED_GLU=0`` keeps upstream's ops."""
 
 from __future__ import annotations
 

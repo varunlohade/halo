@@ -14,8 +14,6 @@ from halo.kernels.softcapped_glu import softcapped_silu_mul_eager
 from halo.models.families import inkling2 as inkling2_family
 from tests.common.numerics import max_abs_rel_err
 
-pytestmark = pytest.mark.cpu
-
 # The release's caps, and a pair inside the inputs' scale, where a dropped or swapped cap moves every output.
 CAPS = ((4.0, 25.0), (0.5, 0.3))
 # The oracle computes in fp32 as upstream does: ~6x its measured worst error against the fp64 closed form (3.1e-7),
@@ -92,4 +90,4 @@ def test_patch_installs_the_fused_forward_and_keeps_cpu_upstream(module_cls, con
 
 
 if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-q"]))
+    raise SystemExit(pytest.main([__file__, "-v"]))
