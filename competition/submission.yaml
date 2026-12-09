@@ -58,7 +58,7 @@ run:
   config: "scripts/benchmarks/reference/configs/inkling2-mini-sft-lora-1gpu.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: "H200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: 10     # how long the command takes on that hardware
+  minutes: 4     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -213,7 +213,7 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
 artifacts: ["competition/result.json"]       # paths with logs, traces or profiles
 agents:             # coding agents used
   - {name: "Claude Code", model: "claude-opus-5-5"}
-notes: "run.minutes is an estimate for one measure launch from an empty cache (the 52.8 GB model download, the data build and one launch); the full compare.py run that produced the result took 179 minutes on one H200."           # free form: anything else the judges should know
+notes: "run.minutes is measured: run.command took 215 s on one H200 from a fresh clone with an empty HF cache and scratch root (model download and data build included), and 168 s on the base commit with the model cached; both REFERENCE_RESULT lines hold the same batch_digests_sha256. The full compare.py run that produced the result took 179 minutes."
 limitations: "Smallest gain at seq 1k, batch 1 (1.105x), where step time is bound by kernel launches on the CPU rather than by GPU work. seq 32k does not fit on one H200 on either side. The kernels are CUDA-only; CPU runs keep upstream's ops. Measured on H200 only; Blackwell and RTX 6000 PRO were not tested. The multi-GPU EP path picks up the SwiGLU kernel through the same module forward, but no multi-GPU row was measured."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.

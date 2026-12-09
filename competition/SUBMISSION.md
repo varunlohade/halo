@@ -37,7 +37,7 @@ Tokens per second per GPU, the geometric mean over the reference row's points: 2
 python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 8192x1
 ```
 
-One H200, about 10 minutes from an empty cache. The full comparison is `python scripts/benchmarks/reference/compare.py run inkling2-mini-sft-lora-1gpu --base d18283633f241412d888c2d9a3c3858698be38bd`.
+One H200, about 4 minutes from an empty cache. The full comparison is `python scripts/benchmarks/reference/compare.py run inkling2-mini-sft-lora-1gpu --base d18283633f241412d888c2d9a3c3858698be38bd`.
 
 ## What it builds on
 
