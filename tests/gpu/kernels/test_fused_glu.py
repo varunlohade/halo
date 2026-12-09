@@ -19,7 +19,6 @@ from halo.kernels.fused_glu import (
     gptoss_glu_eager,
     silu_mul_eager,
     silu_then_clamp_mul_eager,
-    softcapped_silu_mul_eager,
 )
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import max_abs_rel_err
@@ -237,7 +236,6 @@ def test_the_switch_runs_every_combine_eagerly_on_cuda():
         GluCombine.clamped_silu(LIMIT): clamped_silu_mul_eager(gate, up, LIMIT),
         GluCombine.clamped_silu(LIMIT, clamp_activated=True): silu_then_clamp_mul_eager(gate, up, LIMIT),
         GluCombine.gptoss(ALPHA, LIMIT): gptoss_glu_eager(gate, up, ALPHA, LIMIT),
-        GluCombine.softcapped_silu(*SOFTCAPS[0]): softcapped_silu_mul_eager(gate, up, *SOFTCAPS[0]),
     }
     assert {combine.name for combine in eager_forms} == {
         "silu",
@@ -245,7 +243,6 @@ def test_the_switch_runs_every_combine_eagerly_on_cuda():
         "clamped_silu",
         "silu_then_clamp",
         "gptoss",
-        "softcapped_silu",
     }
 
     def no_kernel(*_args):
@@ -259,38 +256,6 @@ def test_the_switch_runs_every_combine_eagerly_on_cuda():
         for combine, eager in eager_forms.items():
             assert torch.equal(combine(gate, up), eager), combine.name
             assert torch.equal(combine.packed(gate_up), eager), combine.name
-
-
-# Inkling 2's release caps, then a pair well inside the inputs' scale: run second, it fails if the first launch's
-# caps were baked into the binary.
-SOFTCAPS = ((4.0, 25.0), (0.5, 0.3))
-# fp32: the kernel's libdevice tanh and fast sigmoid against torch's, a few ulp amplified by the 1 - tanh^2 cancellation
-# on saturated elements. bf16: one output rounding apart where the fp32 values straddle a bf16 boundary.
-SOFTCAPPED_DTYPE_TOLS = ((torch.float32, 1e-5), (torch.bfloat16, 2e-2))
-SOFTCAPPED_WIDTHS = (2304, 5)  # Inkling 2's expert width, and one masking a partial tile.
-
-
-def test_softcapped_glu_matches_eager(caps, dtype, tol, width):
-    """Both forms against the fp32 oracle under a fixed random upstream gradient: ``sum(out**2)`` would weight each
-    gradient by the output, near zero wherever a tanh or the sigmoid saturates, and leave those terms unjudged."""
-    generator = torch.Generator(device="cuda").manual_seed(width)
-    for n in (1, 333, 4099):
-        base = torch.randn(n, 2 * width, generator=generator, device="cuda", dtype=dtype) * 8
-        grad = torch.randn(n, width, generator=generator, device="cuda", dtype=dtype)
-        reference = base.clone().requires_grad_(True)
-        expected = softcapped_silu_mul_eager(*reference.chunk(2, dim=-1), *caps)
-        expected.backward(grad)
-        combine = GluCombine.softcapped_silu(*caps)
-        for form, call in (("packed", combine.packed), ("halves", lambda gu: combine(*gu.chunk(2, dim=-1)))):
-            gate_up = base.clone().requires_grad_(True)
-            out = call(gate_up)
-            out.backward(grad)
-            rels = [max_abs_rel_err(out, expected), max_abs_rel_err(gate_up.grad, reference.grad)]
-            print(
-                f"  softcapped_silu caps={caps} {form} n={n:5d} [{dtype}] rel fwd/grad = {[f'{r:.1e}' for r in rels]}"
-            )
-            assert out.dtype == dtype and out.shape == (n, width)
-            assert all(rel < tol for rel in rels), f"softcapped {caps} {form} n={n} [{dtype}] rel fwd/grad={rels}"
 
 
 def _compiled_binaries(kernel) -> int:
@@ -373,14 +338,6 @@ def run(ctx) -> dict:
             f"clamped_glu_subgradient_at_the_bound[{variant.name}]",
             lambda: test_clamped_glu_subgradient_at_the_bound(variant),
         )
-    for caps in SOFTCAPS:
-        for dtype, tol in SOFTCAPPED_DTYPE_TOLS:
-            for width in SOFTCAPPED_WIDTHS:
-                record_check(
-                    checks,
-                    f"softcapped_glu_matches_eager[{caps}-{dtype}-{width}]",
-                    lambda: test_softcapped_glu_matches_eager(caps, dtype, tol, width),
-                )
     record_check(
         checks,
         "up_plus_one_is_all_that_separates_the_two_pre_activation_variants",
