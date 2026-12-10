@@ -19,7 +19,12 @@ from halo.kernels.block_residual import (
     fused_block_residual_enabled,
     warm_block_residual_kernels,
 )
-from halo.kernels.message_gate import fused_gate_input, fused_gate_mix, fused_message_gate_enabled
+from halo.kernels.message_gate import (
+    fused_gate_input,
+    fused_gate_mix,
+    fused_message_gate_enabled,
+    warm_message_gate_kernels,
+)
 from halo.kernels.softcapped_glu import (
     fused_softcapped_glu_enabled,
     fused_softcapped_silu_mul,
@@ -120,7 +125,10 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
     """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
     inputs against the weights it pins to fp32, which the run dtype casts. On CUDA one kernel pair builds the down
     projection's input and one mixes; projections that share the down projection's dtype read its output as it is, the
-    fp32 round trip between them changing no value."""
+    fp32 round trip between them changing no value. Under autocast it runs upstream's forward as is, by choice: autocast
+    hands upstream's tanh the projections' outputs at its dtype, which both paths here would upcast first."""
+    if torch.is_autocast_enabled(hidden_states.device.type):
+        return UPSTREAM_MESSAGE_GATE_FORWARD(self, hidden_states, message)
     hidden_states, message = hidden_states.float(), message.float()
     if hidden_states.is_cuda and fused_message_gate_enabled():
         gate_hidden_states = self.down_proj(
@@ -413,12 +421,16 @@ def warm_softcapped_glu(model: nn.Module) -> None:
             warm_softcapped_glu_kernels(device, dtype, width)
 
 
+def _residual_query_count(residual: nn.Module) -> int:
+    return 1 if residual.query.dim() == 1 else residual.query.shape[-2]
+
+
 def attention_residual_layouts(model: nn.Module) -> set[tuple[torch.device, int, int, float]]:
     """``(device, query count, hidden size, norm eps)`` of each block and message attention residual of ``model``."""
     return {
         (
             module.query.device,
-            1 if module.query.dim() == 1 else module.query.shape[-2],
+            _residual_query_count(module),
             module.query.shape[-1],
             _unweighted_norm_epsilon(module.norm),
         )
@@ -443,10 +455,47 @@ def warm_attention_residuals(model: nn.Module) -> None:
             warm_block_residual_kernels(device, dtype, partial_dtype, n_queries, hidden, eps)
 
 
+def message_gate_layouts(
+    model: nn.Module,
+) -> set[tuple[torch.device, int, float, torch.dtype, torch.dtype, torch.dtype]]:
+    """``(device, hidden size, norm eps, down, forget and message gate projection dtypes)`` of each message gate of
+    ``model``."""
+    return {
+        (
+            module.down_proj.weight.device,
+            module.forget_gate_proj.weight.shape[0],
+            _unweighted_norm_epsilon(module.norm),
+            module.down_proj.weight.dtype,
+            module.forget_gate_proj.weight.dtype,
+            module.message_gate_proj.weight.dtype,
+        )
+        for module in model.modules()
+        if isinstance(module, inkling2_loop_modeling.Inkling2LoopMessageGate)
+    }
+
+
+def warm_message_gates(model: nn.Module) -> None:
+    """Compile both kernel pairs each CUDA message gate of ``model`` runs, so no step compiles one: its hidden states one
+    query of a block residual's ``[..., Q, H]`` output at each query count of the model's block residuals, its message
+    one of the message residual's. Rank-local, no collective; a no-op with the knob off."""
+    if not fused_message_gate_enabled() or not torch.cuda.is_available():
+        return
+    layouts = [layout for layout in message_gate_layouts(model) if layout[0].type == "cuda"]
+    message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
+    residuals = [module for module in model.modules() if isinstance(module, _ATTENTION_RESIDUAL_CLASSES)]
+    hidden_stacks = {_residual_query_count(module) for module in residuals if not isinstance(module, message_residual)}
+    message_stacks = {_residual_query_count(module) for module in residuals if isinstance(module, message_residual)}
+    for layout in sorted(layouts, key=str):
+        for hidden_stack in sorted(hidden_stacks):
+            for message_stack in sorted(message_stacks):
+                warm_message_gate_kernels(*layout, hidden_stack, message_stack)
+
+
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once, and the load-time warm-ups of their kernels."""
     register_kernel_warmup(warm_softcapped_glu)
     register_kernel_warmup(warm_attention_residuals)
+    register_kernel_warmup(warm_message_gates)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate

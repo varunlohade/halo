@@ -7,7 +7,7 @@ and backward. The kernels themselves run in ``tests/gpu/kernels``."""
 import pytest
 import torch
 
-from halo.kernels import block_residual, softcapped_glu
+from halo.kernels import block_residual, message_gate, softcapped_glu
 from halo.model_loading import finalization
 from halo.model_loading.finalization import finalize_loaded_model
 from halo.models import kernel_warmups
@@ -20,6 +20,7 @@ HIDDEN = TINY_INKLING2_TEXT["hidden_size"]
 EXPERT_WIDTH = TINY_INKLING2_TEXT["moe_intermediate_size"]
 # Sliding layers read one query, full-attention layers three, Mini's message read four.
 QUERY_COUNTS = (1, 3, 4)
+GATE_RANK = 8
 
 
 @pytest.fixture(autouse=True)
@@ -59,9 +60,21 @@ def residual_warmed(monkeypatch):
     return calls
 
 
-def test_the_family_patch_registers_both_warmups_once():
+@pytest.fixture
+def gate_warmed(monkeypatch):
+    calls = []
+    _on_cuda(monkeypatch, "message_gate_layouts")
+    monkeypatch.setattr(inkling2_family, "warm_message_gate_kernels", lambda *arguments: calls.append(arguments))
+    return calls
+
+
+def test_the_family_patch_registers_each_warmup_once():
     inkling2_family.apply_inkling2_patches()
-    assert kernel_warmups._warmups == [inkling2_family.warm_softcapped_glu, inkling2_family.warm_attention_residuals]
+    assert kernel_warmups._warmups == [
+        inkling2_family.warm_softcapped_glu,
+        inkling2_family.warm_attention_residuals,
+        inkling2_family.warm_message_gates,
+    ]
 
 
 def test_finalizing_warms_the_softcapped_swiglu_at_the_experts_width_and_dtype(glu_warmed, mini):
@@ -88,24 +101,43 @@ def test_an_fp32_model_warms_one_partial_dtype(residual_warmed):
     assert len(residual_warmed) == len({call[3] for call in residual_warmed})
 
 
+def test_finalizing_warms_each_gate_layout_at_every_hidden_and_message_stack(gate_warmed, mini):
+    finalize_loaded_model(mini)
+    eps = gate_warmed[0][2]
+    # A gate reads one query of a sliding (1) or full-attention (3) block residual, and one of the four messages.
+    assert gate_warmed == [(CUDA, HIDDEN, eps, *[torch.bfloat16] * 3, n_queries, 4) for n_queries in (1, 3)]
+
+
+def test_a_gate_projection_pinned_to_fp32_warms_at_its_own_dtype(gate_warmed, mini):
+    next(module for module in mini.modules() if hasattr(module, "message_gate_proj")).message_gate_proj.float()
+    finalize_loaded_model(mini)
+    assert {call[3:6] for call in gate_warmed} == {
+        (torch.bfloat16, torch.bfloat16, torch.bfloat16),
+        (torch.bfloat16, torch.bfloat16, torch.float32),
+    }
+
+
 @pytest.mark.parametrize(
-    "switch", ["fused_softcapped_glu_enabled", "fused_block_residual_enabled"], ids=["glu", "residual"]
+    "switch",
+    ["fused_softcapped_glu_enabled", "fused_block_residual_enabled", "fused_message_gate_enabled"],
+    ids=["glu", "residual", "gate"],
 )
-def test_a_knob_off_warms_nothing_of_its_kernel(glu_warmed, residual_warmed, mini, monkeypatch, switch):
+def test_a_knob_off_warms_nothing_of_its_kernel(glu_warmed, residual_warmed, gate_warmed, mini, monkeypatch, switch):
     monkeypatch.setattr(inkling2_family, switch, lambda: False)
     finalize_loaded_model(mini)
     assert (glu_warmed == []) == (switch == "fused_softcapped_glu_enabled")
     assert (residual_warmed == []) == (switch == "fused_block_residual_enabled")
+    assert (gate_warmed == []) == (switch == "fused_message_gate_enabled")
 
 
-def test_a_model_without_the_modules_warms_nothing(glu_warmed, residual_warmed):
+def test_a_model_without_the_modules_warms_nothing(glu_warmed, residual_warmed, gate_warmed):
     finalize_loaded_model(torch.nn.Linear(2, 2))
-    assert glu_warmed == residual_warmed == []
+    assert glu_warmed == residual_warmed == gate_warmed == []
 
 
 def test_modules_on_cpu_or_a_host_without_cuda_warm_nothing(mini, monkeypatch):
     calls = []
-    for name in ("warm_softcapped_glu_kernels", "warm_block_residual_kernels"):
+    for name in ("warm_softcapped_glu_kernels", "warm_block_residual_kernels", "warm_message_gate_kernels"):
         monkeypatch.setattr(inkling2_family, name, lambda *arguments: calls.append(arguments))
     finalize_loaded_model(mini)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
@@ -141,6 +173,40 @@ def test_the_residual_warmup_runs_each_block_count_class_forward_and_backward(mo
     for n_blocks in (0, 1, 2):
         expected += [(n_blocks, torch.bfloat16, torch.float32, 3), "backward"]
     assert seen == expected
+
+
+def test_the_gate_warmup_runs_every_stack_slot_pairing_forward_and_backward(monkeypatch):
+    seen = []
+
+    def layout(t):
+        return t.dtype, t.stride(0), t.storage_offset()
+
+    def gate_input(hidden, message, eps, dtype):
+        seen.append(("input", layout(hidden), layout(message), dtype))
+        out = message_gate.gate_input_eager(hidden, message, eps, dtype)
+        out.register_hook(lambda grad: seen.append("input backward"))
+        return out
+
+    def gate_mix(forget, gain, hidden, message):
+        seen.append(("mix", layout(forget), layout(gain), layout(hidden), layout(message)))
+        out = message_gate.gate_mix_eager(forget, gain, hidden, message)
+        out.register_hook(lambda grad: seen.append("mix backward"))
+        return out
+
+    monkeypatch.setattr(message_gate, "fused_gate_input", gate_input)
+    monkeypatch.setattr(message_gate, "fused_gate_mix", gate_mix)
+    message_gate.warm_message_gate_kernels(
+        torch.device("cpu"), HIDDEN, 1e-6, torch.bfloat16, torch.bfloat16, torch.float32, 3, 4
+    )
+    expected = []
+    for hidden_slot in range(3):
+        for message_slot in range(4):
+            hidden = (torch.float32, 3 * HIDDEN, hidden_slot * HIDDEN)
+            message = (torch.float32, 4 * HIDDEN, message_slot * HIDDEN)
+            forget, gain = (torch.bfloat16, HIDDEN, 0), (torch.float32, HIDDEN, 0)
+            expected += [("input", hidden, message, torch.bfloat16), ("mix", forget, gain, hidden, message)]
+    assert [item for item in seen if isinstance(item, tuple)] == expected
+    assert seen.count("input backward") == seen.count("mix backward") == 3 * 4
 
 
 if __name__ == "__main__":

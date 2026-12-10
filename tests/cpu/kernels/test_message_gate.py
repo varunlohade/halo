@@ -103,5 +103,39 @@ def test_patch_keeps_cpu_on_the_eager_gate():
     assert torch.equal(gate(hidden, message), inkling2_family.UPSTREAM_MESSAGE_GATE_FORWARD(gate, hidden, message))
 
 
+def _fwd_bwd(forward, gate, hidden, message, grad_out):
+    """``forward``'s output and the gradients of its states and of the gate's three projection weights."""
+    gate.zero_grad(set_to_none=True)
+    leaves = [t.clone().requires_grad_(True) for t in (hidden, message)]
+    out = forward(gate, *leaves)
+    out.backward(grad_out.to(out.dtype))
+    weights = (gate.down_proj.weight, gate.forget_gate_proj.weight, gate.message_gate_proj.weight)
+    return out.detach(), *(leaf.grad for leaf in leaves), *(weight.grad for weight in weights)
+
+
+def test_patched_gate_trains_the_projection_weights_as_upstream():
+    inkling2_family.apply_inkling2_patches()
+    gate = _gate()
+    hidden, message, _, _, _, grad_out = _states(torch.float32)
+    patched = _fwd_bwd(Inkling2LoopMessageGate.forward, gate, hidden, message, grad_out)
+    upstream = _fwd_bwd(inkling2_family.UPSTREAM_MESSAGE_GATE_FORWARD, gate, hidden, message, grad_out)
+    for index, (actual, reference) in enumerate(zip(patched, upstream, strict=True)):
+        assert reference.abs().max() > 0, f"premise: output {index} is not zero"
+        assert torch.equal(actual, reference), f"output {index}"
+
+
+def test_patched_gate_under_autocast_is_upstreams_forward():
+    """Autocast hands upstream's tanh the projections' outputs at its dtype, which a path upcasting them first misses
+    by a bf16 rounding."""
+    inkling2_family.apply_inkling2_patches()
+    gate = _gate()
+    hidden, message, _, _, _, grad_out = _states(torch.float32)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        patched = _fwd_bwd(Inkling2LoopMessageGate.forward, gate, hidden, message, grad_out)
+        upstream = _fwd_bwd(inkling2_family.UPSTREAM_MESSAGE_GATE_FORWARD, gate, hidden, message, grad_out)
+    for index, (actual, reference) in enumerate(zip(patched, upstream, strict=True)):
+        assert torch.equal(actual, reference), f"output {index}"
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

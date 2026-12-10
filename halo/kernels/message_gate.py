@@ -330,3 +330,33 @@ def fused_gate_mix(
             f"{tuple(message.shape)} must match"
         )
     return _FusedGateMix.apply(forget, gain, hidden, message)
+
+
+def warm_message_gate_kernels(
+    device: torch.device,
+    width: int,
+    eps: float,
+    input_dtype: torch.dtype,
+    forget_dtype: torch.dtype,
+    gain_dtype: torch.dtype,
+    hidden_stack: int,
+    message_stack: int,
+) -> None:
+    """Compile both kernel pairs, forward and backward, for the down projection's input at ``input_dtype`` and the two
+    gate logits at ``forget_dtype`` and ``gain_dtype``, with fp32 ``hidden`` and ``message`` read as each slot of a
+    ``[2, hidden_stack, width]`` and a ``[2, message_stack, width]`` stack, as the loop unbinds them: Triton specializes
+    a launch on its row strides and pointer alignment. Rank-local."""
+    hidden_states = torch.zeros(2, hidden_stack, width, device=device, requires_grad=True)
+    messages = torch.zeros(2, message_stack, width, device=device, requires_grad=True)
+    for hidden_slot in range(hidden_stack):
+        for message_slot in range(message_stack):
+            hidden, message = hidden_states[:, hidden_slot], messages[:, message_slot]
+            forget = torch.zeros(2, width, device=device, dtype=forget_dtype, requires_grad=True)
+            gain = torch.zeros(2, width, device=device, dtype=gain_dtype, requires_grad=True)
+            gate_input = fused_gate_input(hidden, message, eps, input_dtype)
+            mixed = fused_gate_mix(forget, gain, hidden, message)
+            torch.autograd.grad(
+                (gate_input, mixed),
+                (hidden_states, messages, forget, gain),
+                (torch.ones_like(gate_input), torch.ones_like(mixed)),
+            )

@@ -126,10 +126,14 @@ def test_patched_gate_takes_the_kernels_and_matches_eager():
         return apply
 
     def fwd_bwd(gate):
+        """The output and the gradients of the states and of the three projection weights, so a projection the fused
+        path detaches fails too."""
+        gate.zero_grad(set_to_none=True)
         leaves = hidden.clone().requires_grad_(True), messages.clone().requires_grad_(True)
         out = gate(leaves[0], _message(leaves[1], True))
         out.backward(grad_out)
-        return out.detach(), leaves[0].grad, leaves[1].grad
+        projections = (gate.down_proj, gate.forget_gate_proj, gate.message_gate_proj)
+        return out.detach(), leaves[0].grad, leaves[1].grad, *(projection.weight.grad for projection in projections)
 
     for down_dtype, gate_dtype, tol in (
         (torch.bfloat16, torch.bfloat16, 1e-2),
