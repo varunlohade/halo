@@ -1,6 +1,7 @@
 """``inkling2_relative_flex`` off CUDA: its block mask against the dense mask it stands for, its logits against the
-eager path on padded and packed rows, KV-cache decoding, the warm-up's coverage of the first training and scoring
-rows, the family's short convolutions on packed rows, and the resolver's choice of the kernel."""
+eager path on padded and packed rows, a batch's outputs and input gradients against its rows run alone, KV-cache
+decoding, the warm-up's coverage of the first training and scoring rows, the family's short convolutions on packed
+rows, and the resolver's choice of the kernel."""
 
 from __future__ import annotations
 
@@ -172,6 +173,75 @@ def test_one_forward_builds_each_block_mask_once():
     first = kernel._row_block_masks(position_ids, None, 16, 1, sum(DOCUMENTS))
     assert kernel._row_block_masks(position_ids, None, 16, 1, sum(DOCUMENTS)) is first
     assert kernel._row_block_masks(position_ids, None, None, 1, sum(DOCUMENTS)) is not first
+
+
+def _kernel_leaves(batch: int, length: int) -> dict[str, torch.Tensor]:
+    """Leaves in the layouts the layers hand over: query, key, value and relative logits ``[B, seq, heads, ...]``,
+    sinks ``[B, heads, seq, 1]``."""
+    generator = torch.Generator().manual_seed(batch * 1000 + length)
+    shapes = {"query": (4, 16), "key": (2, 16), "value": (2, 16), "position_bias": (4, 32)}
+    leaves = {name: torch.randn(batch, length, *shape, generator=generator) for name, shape in shapes.items()}
+    leaves["sinks"] = torch.randn(batch, 4, length, 1, generator=generator)
+    return {name: leaf.requires_grad_() for name, leaf in leaves.items()}
+
+
+def _kernel_call(leaves: dict[str, torch.Tensor], attention_mask: torch.Tensor | None) -> torch.Tensor:
+    query, key, value, position_bias = (
+        leaves[name].transpose(1, 2) for name in ("query", "key", "value", "position_bias")
+    )
+    out, _ = kernel.inkling2_relative_flex_attention(
+        None,
+        query,
+        key,
+        value,
+        attention_mask,
+        0.25,
+        sliding_window=40,
+        position_bias=position_bias,
+        sinks=leaves["sinks"],
+    )
+    return out
+
+
+@pytest.mark.parametrize("length", [48, 150], ids=["padded past one tile", "contiguous"])
+@pytest.mark.parametrize("batch", [1, 3])
+def test_a_batch_has_the_outputs_and_input_gradients_of_its_rows_run_alone(batch, length):
+    """Each row on its own is what a slice per row computes: its backward adds exact zeros for the other rows. The
+    batch's rows come from one split per input, whose backward is a single cat, so no slice of the batch is recorded.
+    Uncompiled FlexAttention: compiled on Dynamo's eager backend it returns no gradient for a captured non-leaf
+    tensor, as the relative logits are."""
+    leaves = _kernel_leaves(batch, length)
+    attention_mask = None
+    if batch > 1:
+        attention_mask = torch.ones(batch, length, dtype=torch.long)
+        attention_mask[1, :7] = 0
+    grad_output = torch.randn(batch, length, 4, 16, generator=torch.Generator().manual_seed(7))
+    with (
+        mock.patch.object(flex_attention_module, "_validate_device", no_device_check),
+        mock.patch.object(kernel, "_compiled_flex", flex_attention),
+    ):
+        out = _kernel_call(leaves, attention_mask)
+        out.backward(grad_output)
+        rows = []
+        for row in range(batch):
+            row_leaves = {name: leaf[row : row + 1].detach().requires_grad_() for name, leaf in leaves.items()}
+            row_mask = None if attention_mask is None else attention_mask[row : row + 1]
+            row_out = _kernel_call(row_leaves, row_mask)
+            row_out.backward(grad_output[row : row + 1])
+            rows.append((row_out, row_leaves))
+    assert torch.equal(out, torch.cat([row_out for row_out, _ in rows]))
+    for name, leaf in leaves.items():
+        assert torch.equal(leaf.grad, torch.cat([row_leaves[name].grad for _, row_leaves in rows])), name
+
+    nodes, stack = set(), [out.grad_fn]
+    while stack:
+        node = stack.pop()
+        if node is not None and node not in nodes:
+            nodes.add(node)
+            stack.extend(next_node for next_node, _ in node.next_functions)
+    assert not [node for node in nodes if type(node).__name__ == "SliceBackward0" and node._saved_dim == 0]
+    names = [type(node).__name__ for node in nodes]
+    assert names.count("SplitBackward0") == 4, "query, key, value and relative logits split once each"
 
 
 def test_a_padded_batch_matches_eager():
