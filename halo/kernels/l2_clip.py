@@ -15,10 +15,9 @@ from halo.env import env_flag
 _FUSED_L2_CLIP_ENABLED = env_flag("HALO_FUSED_L2_CLIP", True)
 # Upstream's ``norm + 1e-6``.
 _EPS = 1e-6
-# Elements of one program's ``[tokens, head dim]`` tile, and its token count's bounds; one head vector fits one tile.
+# Elements of one program's ``[tokens, head dim]`` tile, which one head vector must fit, and its most tokens.
 _TILE = 4096
 _MAX_TOKENS = 128
-_MAX_WIDTH = 4096
 # Rows of the scale gradient's partial buffer, one per backward program of a head; their fixed-order sum repeats bit for
 # bit, which atomics would not.
 _MAX_PARTS = 256
@@ -65,12 +64,12 @@ def l2_clip_closed_form(
 
 def _tile(width: int) -> tuple[int, int]:
     block_d = triton.next_power_of_2(width)
-    return block_d, max(1, min(_MAX_TOKENS, _TILE // block_d))
+    return block_d, min(_MAX_TOKENS, _TILE // block_d)
 
 
 # ``n_tokens`` changes every step; specialized, each class of it would compile its own binary.
 @triton.jit(do_not_specialize=["n_tokens"])
-def _fwd_kernel(
+def _l2_clip_fwd_kernel(
     x_ptr,
     scale_ptr,
     out_ptr,
@@ -103,7 +102,7 @@ def _fwd_kernel(
 
 
 @triton.jit(do_not_specialize=["n_tokens", "n_parts"])
-def _bwd_kernel(
+def _l2_clip_bwd_kernel(
     x_ptr,
     scale_ptr,
     dout_ptr,
@@ -162,24 +161,22 @@ def _bwd_kernel(
         tl.store(dscale_partial_ptr + (part * n_heads + head) * width + cols, dscale, mask=col_mask)
 
 
-def _heads(t: torch.Tensor, width: int) -> torch.Tensor:
+def _heads(t: torch.Tensor) -> torch.Tensor:
     """A ``[..., H, D]`` tensor as ``[T, H, D]`` with unit column stride; a strided last dim is copied first."""
     if t.stride(-1) != 1:
         t = t.contiguous()
-    n_heads = t.shape[-2] if t.dim() > 1 else 1
-    return t.reshape(-1, n_heads, width)
+    return t.reshape(-1, *t.shape[-2:])
 
 
 class _FusedL2Clip(torch.autograd.Function):
     @staticmethod
     def forward(ctx, hidden_states: torch.Tensor, scale: torch.Tensor | None, threshold: float) -> torch.Tensor:
-        width = hidden_states.shape[-1]
-        x = _heads(hidden_states, width)
-        n_tokens, n_heads, _ = x.shape
-        out = torch.empty((n_tokens, n_heads, width), device=x.device, dtype=x.dtype)
+        x = _heads(hidden_states)
+        n_tokens, n_heads, width = x.shape
+        out = torch.empty(x.shape, device=x.device, dtype=x.dtype)
         block_d, block_t = _tile(width)
         if out.numel():
-            _fwd_kernel[(triton.cdiv(n_tokens, block_t), n_heads)](
+            _l2_clip_fwd_kernel[(triton.cdiv(n_tokens, block_t), n_heads)](
                 x,
                 x if scale is None else scale,
                 out,
@@ -210,9 +207,9 @@ class _FusedL2Clip(torch.autograd.Function):
         n_parts = min(n_blocks, _MAX_PARTS) if scale_grad else n_blocks
         dx = torch.empty_like(x, memory_format=torch.contiguous_format) if x_grad else None
         partial = torch.empty((n_parts, n_heads, width), device=x.device, dtype=torch.float32) if scale_grad else None
-        if x.numel() and (x_grad or scale_grad):
-            dout = _heads(grad_out, width)
-            _bwd_kernel[(n_parts, n_heads)](
+        if x.numel():
+            dout = _heads(grad_out)
+            _l2_clip_bwd_kernel[(n_parts, n_heads)](
                 x,
                 x if scale is None else scale,
                 dout,
@@ -235,20 +232,18 @@ class _FusedL2Clip(torch.autograd.Function):
                 num_warps=_WARPS,
             )
         d_hidden = dx.view(ctx.shape) if x_grad else None
-        d_scale = None
-        if scale_grad:
-            d_scale = (partial.sum(0) if n_parts else partial.new_zeros(scale.shape)).to(scale.dtype)
+        # The sum over no rows is zero, as the gradient of no tokens is.
+        d_scale = partial.sum(0).to(scale.dtype) if scale_grad else None
         return d_hidden, d_scale, None
 
 
 def fused_l2_clip(hidden_states: torch.Tensor, scale: torch.Tensor | None, threshold: float) -> torch.Tensor:
     """:func:`l2_clip_eager` on the kernel pair: ``[..., H, D]`` states, ``scale`` ``[H, D]`` or None, the result at
     the states' dtype."""
-    width = hidden_states.shape[-1]
-    if width > _MAX_WIDTH:
-        raise ValueError(f"head dim {width} exceeds the L2 clip kernel's one-tile limit of {_MAX_WIDTH}")
+    heads, width = hidden_states.shape[-2:]
+    if width > _TILE:
+        raise ValueError(f"head dim {width} exceeds the L2 clip kernel's one-tile limit of {_TILE}")
     if scale is not None:
-        heads = hidden_states.shape[-2] if hidden_states.dim() > 1 else 1
         if scale.shape != (heads, width):
             raise ValueError(f"scale {tuple(scale.shape)} must be [heads, head dim] = {(heads, width)}")
         if not scale.is_contiguous():
@@ -257,22 +252,19 @@ def fused_l2_clip(hidden_states: torch.Tensor, scale: torch.Tensor | None, thres
 
 
 def warm_l2_clip_kernels(
-    device: torch.device,
-    dtype: torch.dtype,
-    scale_dtype: torch.dtype | None,
-    scale_trains: bool,
-    n_heads: int,
-    width: int,
+    device: torch.device, dtype: torch.dtype, scale_dtype: torch.dtype | None, n_heads: int, width: int
 ) -> None:
     """Compile the kernel pair, forward and backward, for ``[..., n_heads, width]`` states at ``dtype`` and a scale at
-    ``scale_dtype`` (None: no scale) that trains or not: Triton specializes a launch on the scale and on which
-    gradients the backward writes, not on the threshold. Rank-local."""
-    states = torch.zeros(2, n_heads, width, device=device, dtype=dtype, requires_grad=True)
-    leaves = [states]
-    scale = None
-    if scale_dtype is not None:
-        scale = torch.ones(n_heads, width, device=device, dtype=scale_dtype, requires_grad=scale_trains)
-        if scale_trains:
-            leaves.append(scale)
-    out = fused_l2_clip(states, scale, 1.0)
-    torch.autograd.grad(out, leaves, torch.ones_like(out))
+    ``scale_dtype`` (None: no scale). Triton specializes the backward on which gradients it writes, and which a step
+    needs can change after load: a LoRA run freezes the scale, frozen layers below a clip leave its states without
+    one. A scaled clip so compiles each set a backward can run: states and scale, states alone, scale alone.
+    Rank-local."""
+    grad_sets = ((True, False),) if scale_dtype is None else ((True, True), (True, False), (False, True))
+    for states_grad, scale_grad in grad_sets:
+        states = torch.zeros(2, n_heads, width, device=device, dtype=dtype, requires_grad=states_grad)
+        scale = None
+        if scale_dtype is not None:
+            scale = torch.ones(n_heads, width, device=device, dtype=scale_dtype, requires_grad=scale_grad)
+        out = fused_l2_clip(states, scale, 1.0)
+        leaves = [leaf for leaf in (states, scale) if leaf is not None and leaf.requires_grad]
+        torch.autograd.grad(out, leaves, torch.ones_like(out))

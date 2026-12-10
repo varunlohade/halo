@@ -132,27 +132,75 @@ def test_finalizing_warms_each_clip_at_its_states_scale_and_heads(clip_warmed, m
     finalize_loaded_model(mini)
     config = mini.config.get_text_config()
     clips = {
-        (torch.bfloat16, scale_dtype, trains, heads, width)
+        (torch.bfloat16, scale_dtype, heads, width)
         for module in mini.modules()
         if hasattr(module, "linear") and hasattr(module, "norm")
-        for scale_dtype, trains, heads, width in [
-            (module.norm.scale.dtype, True, *module.norm.scale.shape)
+        for scale_dtype, heads, width in [
+            (module.norm.scale.dtype, *module.norm.scale.shape)
             if hasattr(module.norm, "scale")
-            else (None, False, module.linear.weight.shape[0] // module.head_dim, module.head_dim)
+            else (None, module.linear.weight.shape[0] // module.head_dim, module.head_dim)
         ]
         if "L2Clip" in type(module.norm).__name__
     }
-    assert {(None, False, config.num_key_value_heads, config.head_dim)} <= {call[2:] for call in clip_warmed}
-    assert (torch.bfloat16, True, config.num_attention_heads, config.d_rel) in {call[2:] for call in clip_warmed}
+    assert (None, config.num_key_value_heads, config.head_dim) in {call[2:] for call in clip_warmed}
+    assert (torch.bfloat16, config.num_attention_heads, config.d_rel) in {call[2:] for call in clip_warmed}
     assert sorted(clip_warmed, key=str) == sorted(((CUDA, *clip) for clip in clips), key=str)
 
 
-def test_a_frozen_clip_scale_warms_the_backward_without_its_gradient(clip_warmed, mini):
-    for module in mini.modules():
-        if "ScaledL2Clip" in type(module).__name__:
-            module.scale.requires_grad_(False)
+class _RecordedClip(torch.autograd.Function):
+    """The kernel pair's contract in torch; each backward adds the variant it would launch to ``seen``: states dtype,
+    scale dtype, heads, head dim, and whether the states and the scale take a gradient."""
+
+    @staticmethod
+    def forward(ctx, states, scale, threshold, seen):
+        ctx.save_for_backward(states, scale)
+        ctx.threshold, ctx.seen = threshold, seen
+        return l2_clip.l2_clip_eager(states, scale, threshold)
+
+    @staticmethod
+    def backward(ctx, grad):
+        states, scale = ctx.saved_tensors
+        states_grad, scale_grad = ctx.needs_input_grad[:2]
+        ctx.seen.add(
+            (states.dtype, None if scale is None else scale.dtype, *states.shape[-2:], states_grad, scale_grad)
+        )
+        d_states, d_scale = l2_clip.l2_clip_closed_form(
+            states.float(), None if scale is None else scale.float(), ctx.threshold, grad.float()
+        )
+        return (
+            d_states.to(states.dtype) if states_grad else None,
+            d_scale.to(scale.dtype) if scale_grad else None,
+            None,
+            None,
+        )
+
+
+def test_a_lora_run_steps_only_on_clip_variants_the_load_warmed(monkeypatch, mini):
+    """The warm-up runs at load, while every scale trains; a LoRA run then freezes every base parameter and trains
+    adapters on the attention linears, so a step's backward writes the states' gradient and not the scale's. Each
+    variant that step launches must be one the warm-up compiled."""
+    warmed, stepped = set(), set()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(finalization, "apply_fla_launch_options", lambda: None)
+    layouts, warm = inkling2_family.l2_clip_layouts, l2_clip.warm_l2_clip_kernels
+    monkeypatch.setattr(
+        inkling2_family, "l2_clip_layouts", lambda model: {(CUDA, *item[1:]) for item in layouts(model)}
+    )
+    monkeypatch.setattr(
+        inkling2_family, "warm_l2_clip_kernels", lambda device, *layout: warm(torch.device("cpu"), *layout)
+    )
+    monkeypatch.setattr(l2_clip, "fused_l2_clip", lambda *arguments: _RecordedClip.apply(*arguments, warmed))
+    monkeypatch.setattr(inkling2_family, "fused_l2_clip", lambda *arguments: _RecordedClip.apply(*arguments, stepped))
+    monkeypatch.setattr(inkling2_family, "_takes_fused_l2_clip", lambda states: True)
+    scales = [module.scale for module in mini.modules() if "ScaledL2Clip" in type(module).__name__]
+    assert scales and all(scale.requires_grad for scale in scales), "premise: the scales train at load"
     finalize_loaded_model(mini)
-    assert {call[3] for call in clip_warmed} == {False}
+    for name, parameter in mini.named_parameters():
+        parameter.requires_grad = name.endswith(("q_proj.linear.weight", "k_proj.linear.weight"))
+    input_ids = torch.randint(0, TINY_INKLING2_TEXT["unpadded_vocab_size"], (1, 12))
+    mini(input_ids=input_ids).logits.float().square().mean().backward()
+    assert any(variant[1] is not None and not variant[5] for variant in stepped), "premise: a frozen scale ran"
+    assert stepped <= warmed, f"variants a step launched that the warm-up did not compile: {stepped - warmed}"
 
 
 @pytest.mark.parametrize(
@@ -260,24 +308,27 @@ def test_the_gate_warmup_runs_every_stack_slot_pairing_forward_and_backward(monk
     assert seen.count("input backward") == seen.count("mix backward") == 3 * 4
 
 
-@pytest.mark.parametrize(
-    "scale_dtype, trains",
-    [(None, False), (torch.bfloat16, True), (torch.float32, False)],
-    ids=["plain", "trains", "frozen"],
-)
-def test_the_clip_warmup_runs_forward_and_backward(monkeypatch, scale_dtype, trains):
+@pytest.mark.parametrize("scale_dtype", [None, torch.bfloat16, torch.float32], ids=["plain", "bf16", "fp32"])
+def test_the_clip_warmup_runs_every_gradient_set_forward_and_backward(monkeypatch, scale_dtype):
     seen = []
 
     def eager(states, scale, threshold):
-        seen.append((states.dtype, states.shape[1:], None if scale is None else (scale.dtype, scale.requires_grad)))
+        scale_layout = None if scale is None else (scale.dtype, scale.requires_grad)
+        seen.append((states.dtype, states.shape[1:], states.requires_grad, scale_layout))
         out = l2_clip.l2_clip_eager(states, scale, threshold)
         out.register_hook(lambda grad: seen.append("backward"))
         return out
 
     monkeypatch.setattr(l2_clip, "fused_l2_clip", eager)
-    l2_clip.warm_l2_clip_kernels(torch.device("cpu"), torch.bfloat16, scale_dtype, trains, 4, 32)
-    scale = None if scale_dtype is None else (scale_dtype, trains)
-    assert seen == [(torch.bfloat16, (4, 32), scale), "backward"]
+    l2_clip.warm_l2_clip_kernels(torch.device("cpu"), torch.bfloat16, scale_dtype, 4, 32)
+    if scale_dtype is None:
+        grad_sets = [(True, None)]
+    else:
+        grad_sets = [(True, (scale_dtype, True)), (True, (scale_dtype, False)), (False, (scale_dtype, True))]
+    expected = []
+    for states_grad, scale_layout in grad_sets:
+        expected += [(torch.bfloat16, (4, 32), states_grad, scale_layout), "backward"]
+    assert seen == expected
 
 
 if __name__ == "__main__":

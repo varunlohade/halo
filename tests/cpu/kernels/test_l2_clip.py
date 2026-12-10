@@ -159,11 +159,7 @@ def _fwd_bwd(module, forward, states, grad, position_ids):
 
 
 _PLAIN = (inkling2_modeling.Inkling2L2Clip, inkling2_loop_modeling.Inkling2LoopL2Clip)
-_UPSTREAM = {
-    "L2Clip": inkling2_family.UPSTREAM_L2_CLIP_FORWARDS,
-    "ScaledL2Clip": inkling2_family.UPSTREAM_SCALED_L2_CLIP_FORWARDS,
-    "LogScaledL2Clip": inkling2_family.UPSTREAM_LOG_SCALED_L2_CLIP_FORWARDS,
-}
+_UPSTREAM = inkling2_family.UPSTREAM_L2_CLIP_FORWARDS
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -186,7 +182,7 @@ def test_patched_clips_match_upstream(closed_form_seam, modeling, prefix, stride
         patched = _fwd_bwd(module, type(module).forward, states, grad, position_ids)
         assert closed_form_seam["calls"] == [THRESHOLD], f"{name}: the patched forward did not take one fused call"
         closed_form_seam["fused"] = False
-        upstream = _fwd_bwd(module, _UPSTREAM[name][prefix], states, grad, position_ids)
+        upstream = _fwd_bwd(module, _UPSTREAM[prefix, name], states, grad, position_ids)
         tol = 1e-5 if dtype == torch.float32 else 1e-2
         for index, (actual, reference) in enumerate(zip(patched, upstream, strict=True)):
             if reference is None:
@@ -205,11 +201,11 @@ def test_patch_keeps_cpu_and_autocast_on_upstream():
         assert not inkling2_family._takes_fused_l2_clip(states)
     plain, scaled, log_scaled = _modules(inkling2_loop_modeling, "Inkling2Loop")
     position_ids = torch.arange(7).expand(2, 7)
-    assert torch.equal(plain(states), _UPSTREAM["L2Clip"]["Inkling2Loop"](plain, states))
-    assert torch.equal(scaled(states), _UPSTREAM["ScaledL2Clip"]["Inkling2Loop"](scaled, states))
+    assert torch.equal(plain(states), _UPSTREAM["Inkling2Loop", "L2Clip"](plain, states))
+    assert torch.equal(scaled(states), _UPSTREAM["Inkling2Loop", "ScaledL2Clip"](scaled, states))
     assert torch.equal(
         log_scaled(states, position_ids),
-        _UPSTREAM["LogScaledL2Clip"]["Inkling2Loop"](log_scaled, states, position_ids),
+        _UPSTREAM["Inkling2Loop", "LogScaledL2Clip"](log_scaled, states, position_ids),
     )
 
 

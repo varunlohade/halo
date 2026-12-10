@@ -48,18 +48,11 @@ UPSTREAM_LOOP_GET_RELATIVE_DISTANCE = inkling2_loop_modeling.get_relative_distan
 UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual.forward
 UPSTREAM_MESSAGE_GATE_FORWARD = inkling2_loop_modeling.Inkling2LoopMessageGate.forward
 UPSTREAM_SOFTCAPPED_SWIGLU_FORWARD = inkling2_modeling.Inkling2SoftcappedSwiGLU.forward
-# Per class prefix (``Inkling2``, ``Inkling2Loop``).
+# Per ``(class prefix, clip)``, as ``("Inkling2Loop", "ScaledL2Clip")``.
 UPSTREAM_L2_CLIP_FORWARDS = {
-    prefix: getattr(modeling, f"{prefix}L2Clip").forward
+    (prefix, clip): getattr(modeling, prefix + clip).forward
     for modeling, prefix in ((inkling2_modeling, "Inkling2"), (inkling2_loop_modeling, "Inkling2Loop"))
-}
-UPSTREAM_SCALED_L2_CLIP_FORWARDS = {
-    prefix: getattr(modeling, f"{prefix}ScaledL2Clip").forward
-    for modeling, prefix in ((inkling2_modeling, "Inkling2"), (inkling2_loop_modeling, "Inkling2Loop"))
-}
-UPSTREAM_LOG_SCALED_L2_CLIP_FORWARDS = {
-    prefix: getattr(modeling, f"{prefix}LogScaledL2Clip").forward
-    for modeling, prefix in ((inkling2_modeling, "Inkling2"), (inkling2_loop_modeling, "Inkling2Loop"))
+    for clip in ("L2Clip", "ScaledL2Clip", "LogScaledL2Clip")
 }
 
 _SOFTCAPPED_SWIGLU_CLASSES = (
@@ -137,7 +130,9 @@ def _softcapped_swiglu_forward(upstream):
 
 
 def _takes_fused_l2_clip(hidden_states: torch.Tensor) -> bool:
-    """CUDA states with the knob on. Under autocast the clips run upstream's ops, as the message gate does."""
+    """CUDA states with the knob on. Under autocast the clips run upstream's ops: the kernel's maths would match (upstream
+    clips in fp32 either way), but the states would arrive at autocast's dtype, not the linear's the load-time warm-up
+    compiles for, and the step would compile."""
     return (
         hidden_states.is_cuda and fused_l2_clip_enabled() and not torch.is_autocast_enabled(hidden_states.device.type)
     )
@@ -569,12 +564,11 @@ def warm_message_gates(model: nn.Module) -> None:
                 warm_message_gate_kernels(*layout, hidden_stack, message_stack)
 
 
-def l2_clip_layouts(
-    model: nn.Module,
-) -> set[tuple[torch.device, torch.dtype, torch.dtype | None, bool, int, int]]:
-    """``(device, states dtype, scale dtype or None, whether the scale trains, heads, head dim)`` of each attention L2
-    clip of ``model``: the ``norm`` of a query, key or relative-bias projection, its states at the ``linear``'s dtype
-    (the short convolution between the keys' linear and clip returns its input's dtype)."""
+def l2_clip_layouts(model: nn.Module) -> set[tuple[torch.device, torch.dtype, torch.dtype | None, int, int]]:
+    """``(device, states dtype, scale dtype or None, heads, head dim)`` of each attention L2 clip of ``model``: the
+    ``norm`` of a query, key or relative-bias projection, its states at the ``linear``'s dtype (the short convolution
+    between the keys' linear and clip returns its input's dtype). Whether a scale trains is no part of it: the warm-up
+    compiles each gradient set, as a LoRA run freezes the scales after load."""
     layouts = set()
     for module in model.modules():
         norm, linear = getattr(module, "norm", None), getattr(module, "linear", None)
@@ -583,11 +577,9 @@ def l2_clip_layouts(
         weight = linear.weight
         if isinstance(norm, _SCALED_L2_CLIP_CLASSES):
             heads, width = norm.scale.shape
-            layouts.add((weight.device, weight.dtype, norm.scale.dtype, norm.scale.requires_grad, heads, width))
+            layouts.add((weight.device, weight.dtype, norm.scale.dtype, heads, width))
         elif isinstance(norm, _L2_CLIP_CLASSES):
-            layouts.add(
-                (weight.device, weight.dtype, None, False, weight.shape[0] // module.head_dim, module.head_dim)
-            )
+            layouts.add((weight.device, weight.dtype, None, weight.shape[0] // module.head_dim, module.head_dim))
     return layouts
 
 
