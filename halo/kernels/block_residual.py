@@ -16,6 +16,10 @@ _FUSED_BLOCK_RESIDUAL_ENABLED = env_flag("HALO_FUSED_BLOCK_RESIDUAL", True)
 # one compile per dtype pair and query count serves every width and row count.
 _CHUNK = 1024
 _WARPS = 4
+# Triton specializes an int argument on divisibility by 16, and some releases on 1. Inkling 2 stacks at most eight
+# blocks, so these cover every class a step selects; an empty stack also passes the partial state's pointer as the
+# blocks'.
+_WARMUP_BLOCK_COUNTS = (0, 1, 2)
 
 
 def fused_block_residual_enabled() -> bool:
@@ -327,3 +331,21 @@ def fused_block_residual(
     """:func:`block_residual_eager` on the kernel pair: ``[..., N, H]``, ``[..., H]`` and ``[Q, H]`` to the fp32
     ``[..., Q, H]`` mix."""
     return _FusedBlockResidual.apply(blocks, partial, queries, eps)
+
+
+def warm_block_residual_kernels(
+    device: torch.device,
+    blocks_dtype: torch.dtype,
+    partial_dtype: torch.dtype,
+    n_queries: int,
+    hidden: int,
+    eps: float,
+) -> None:
+    """Compile the kernel pair, forward and backward, for one dtype pair and query count at each block count in
+    :data:`_WARMUP_BLOCK_COUNTS`. Rank-local."""
+    queries = torch.zeros(n_queries, hidden, device=device)
+    for n_blocks in _WARMUP_BLOCK_COUNTS:
+        blocks = torch.zeros(1, n_blocks, hidden, device=device, dtype=blocks_dtype, requires_grad=True)
+        partial = torch.zeros(1, hidden, device=device, dtype=partial_dtype, requires_grad=True)
+        out = fused_block_residual(blocks, partial, queries, eps)
+        torch.autograd.grad(out, (blocks, partial), torch.ones_like(out))

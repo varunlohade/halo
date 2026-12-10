@@ -163,3 +163,15 @@ def fused_softcapped_silu_mul(
     if gate.shape != up.shape or gate.dtype != up.dtype:
         raise ValueError(f"gate {tuple(gate.shape)} {gate.dtype} and up {tuple(up.shape)} {up.dtype} must match")
     return _FusedSoftcappedGLU.apply(gate, up, float(gate_softcap), float(up_softcap))
+
+
+def warm_softcapped_glu_kernels(device: torch.device, dtype: torch.dtype, width: int) -> None:
+    """Compile the kernel pair, forward and backward, for ``width``-wide halves in ``dtype``: as the two halves of one
+    ``[T, 2 * width]`` projection, which upstream's experts chunk, and as two contiguous tensors, since Triton
+    specializes a launch on its row strides and pointer alignment. Rank-local."""
+    # Two rows: one row is contiguous at any row stride, so ``contiguous`` would keep the chunk's.
+    gate_up = torch.zeros(2, 2 * width, device=device, dtype=dtype, requires_grad=True)
+    gate, up = gate_up.chunk(2, dim=-1)
+    for halves in ((gate, up), (gate.contiguous(), up.contiguous())):
+        out = fused_softcapped_silu_mul(*halves, 1.0, 1.0)
+        torch.autograd.grad(out, gate_up, torch.ones_like(out))

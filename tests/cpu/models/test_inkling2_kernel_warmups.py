@@ -1,0 +1,147 @@
+#!/usr/bin/env python
+"""Load-time kernel warm-ups of Inkling 2: the family patch registers them, ``finalize_loaded_model`` runs them over
+the loaded model, and each warms the layouts read off that model's modules, skipping the knob off, a non-CUDA module
+and a model without the modules; each kernel warm-up runs every operand layout and block count a step selects, forward
+and backward. The kernels themselves run in ``tests/gpu/kernels``."""
+
+import pytest
+import torch
+
+from halo.kernels import block_residual, softcapped_glu
+from halo.model_loading import finalization
+from halo.model_loading.finalization import finalize_loaded_model
+from halo.models import kernel_warmups
+from halo.models.families import inkling2 as inkling2_family
+from tests.common.inkling2 import TINY_INKLING2_TEXT
+from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+
+CUDA = torch.device("cuda", 0)
+HIDDEN = TINY_INKLING2_TEXT["hidden_size"]
+EXPERT_WIDTH = TINY_INKLING2_TEXT["moe_intermediate_size"]
+# Sliding layers read one query, full-attention layers three, Mini's message read four.
+QUERY_COUNTS = (1, 3, 4)
+
+
+@pytest.fixture(autouse=True)
+def _registered_warmups(monkeypatch):
+    monkeypatch.setattr(kernel_warmups, "_warmups", [])
+    inkling2_family.apply_inkling2_patches()
+
+
+@pytest.fixture
+def mini():
+    return tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"]).to(torch.bfloat16)
+
+
+def _on_cuda(monkeypatch, layouts_name):
+    """The model's own layouts, moved to a CUDA device the host does not have."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(finalization, "apply_fla_launch_options", lambda: None)
+    real = getattr(inkling2_family, layouts_name)
+    monkeypatch.setattr(
+        inkling2_family, layouts_name, lambda model: {(CUDA, *layout[1:]) for layout in real(model)}
+    )  # fmt: skip
+
+
+@pytest.fixture
+def glu_warmed(monkeypatch):
+    calls = []
+    _on_cuda(monkeypatch, "softcapped_glu_layouts")
+    monkeypatch.setattr(inkling2_family, "warm_softcapped_glu_kernels", lambda *arguments: calls.append(arguments))
+    return calls
+
+
+@pytest.fixture
+def residual_warmed(monkeypatch):
+    calls = []
+    _on_cuda(monkeypatch, "attention_residual_layouts")
+    monkeypatch.setattr(inkling2_family, "warm_block_residual_kernels", lambda *arguments: calls.append(arguments))
+    return calls
+
+
+def test_the_family_patch_registers_both_warmups_once():
+    inkling2_family.apply_inkling2_patches()
+    assert kernel_warmups._warmups == [inkling2_family.warm_softcapped_glu, inkling2_family.warm_attention_residuals]
+
+
+def test_finalizing_warms_the_softcapped_swiglu_at_the_experts_width_and_dtype(glu_warmed, mini):
+    finalize_loaded_model(mini)
+    assert glu_warmed == [(CUDA, torch.bfloat16, EXPERT_WIDTH)]
+
+
+def test_finalizing_warms_every_residual_query_count_with_both_partial_dtypes(residual_warmed, mini):
+    finalize_loaded_model(mini)
+    eps = residual_warmed[0][-1]
+    assert sorted(residual_warmed, key=str) == sorted(
+        (
+            (CUDA, torch.bfloat16, partial_dtype, n_queries, HIDDEN, eps)
+            for n_queries in QUERY_COUNTS
+            for partial_dtype in (torch.bfloat16, torch.float32)
+        ),
+        key=str,
+    )
+
+
+def test_an_fp32_model_warms_one_partial_dtype(residual_warmed):
+    finalize_loaded_model(tiny_family_model(TINY_MOE_FAMILIES["inkling2_text"]))
+    assert {call[1:3] for call in residual_warmed} == {(torch.float32, torch.float32)}
+    assert len(residual_warmed) == len({call[3] for call in residual_warmed})
+
+
+@pytest.mark.parametrize(
+    "switch", ["fused_softcapped_glu_enabled", "fused_block_residual_enabled"], ids=["glu", "residual"]
+)
+def test_a_knob_off_warms_nothing_of_its_kernel(glu_warmed, residual_warmed, mini, monkeypatch, switch):
+    monkeypatch.setattr(inkling2_family, switch, lambda: False)
+    finalize_loaded_model(mini)
+    assert (glu_warmed == []) == (switch == "fused_softcapped_glu_enabled")
+    assert (residual_warmed == []) == (switch == "fused_block_residual_enabled")
+
+
+def test_a_model_without_the_modules_warms_nothing(glu_warmed, residual_warmed):
+    finalize_loaded_model(torch.nn.Linear(2, 2))
+    assert glu_warmed == residual_warmed == []
+
+
+def test_modules_on_cpu_or_a_host_without_cuda_warm_nothing(mini, monkeypatch):
+    calls = []
+    for name in ("warm_softcapped_glu_kernels", "warm_block_residual_kernels"):
+        monkeypatch.setattr(inkling2_family, name, lambda *arguments: calls.append(arguments))
+    finalize_loaded_model(mini)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(finalization, "apply_fla_launch_options", lambda: None)
+    finalize_loaded_model(mini)
+    assert calls == []
+
+
+def test_the_glu_warmup_runs_the_chunked_and_the_contiguous_halves_forward_and_backward(monkeypatch):
+    seen = []
+
+    def eager(gate, up, gate_softcap, up_softcap):
+        seen.append((gate.stride(0), up.stride(0), up.storage_offset()))
+        return softcapped_glu.softcapped_silu_mul_eager(gate, up, gate_softcap, up_softcap)
+
+    monkeypatch.setattr(softcapped_glu, "fused_softcapped_silu_mul", eager)
+    softcapped_glu.warm_softcapped_glu_kernels(torch.device("cpu"), torch.bfloat16, EXPERT_WIDTH)
+    assert seen == [(2 * EXPERT_WIDTH, 2 * EXPERT_WIDTH, EXPERT_WIDTH), (EXPERT_WIDTH, EXPERT_WIDTH, 0)]
+
+
+def test_the_residual_warmup_runs_each_block_count_class_forward_and_backward(monkeypatch):
+    seen = []
+
+    def eager(blocks, partial, queries, eps):
+        seen.append((blocks.shape[-2], blocks.dtype, partial.dtype, queries.shape[0]))
+        out = block_residual.block_residual_eager(blocks, partial, queries, eps)
+        out.register_hook(lambda grad: seen.append("backward"))
+        return out
+
+    monkeypatch.setattr(block_residual, "fused_block_residual", eager)
+    block_residual.warm_block_residual_kernels(torch.device("cpu"), torch.bfloat16, torch.float32, 3, HIDDEN, 1e-6)
+    expected = []
+    for n_blocks in (0, 1, 2):
+        expected += [(n_blocks, torch.bfloat16, torch.float32, 3), "backward"]
+    assert seen == expected
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

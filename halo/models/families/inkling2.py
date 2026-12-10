@@ -14,11 +14,20 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
-from halo.kernels.block_residual import fused_block_residual, fused_block_residual_enabled
-from halo.kernels.softcapped_glu import fused_softcapped_glu_enabled, fused_softcapped_silu_mul
+from halo.kernels.block_residual import (
+    fused_block_residual,
+    fused_block_residual_enabled,
+    warm_block_residual_kernels,
+)
+from halo.kernels.softcapped_glu import (
+    fused_softcapped_glu_enabled,
+    fused_softcapped_silu_mul,
+    warm_softcapped_glu_kernels,
+)
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
@@ -30,6 +39,16 @@ UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD = inkling2_modeling.Inkling2BlockAtten
 UPSTREAM_LOOP_GET_RELATIVE_DISTANCE = inkling2_loop_modeling.get_relative_distance
 UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual.forward
 UPSTREAM_SOFTCAPPED_SWIGLU_FORWARD = inkling2_modeling.Inkling2SoftcappedSwiGLU.forward
+
+_SOFTCAPPED_SWIGLU_CLASSES = (
+    inkling2_modeling.Inkling2SoftcappedSwiGLU,
+    inkling2_loop_modeling.Inkling2LoopSoftcappedSwiGLU,
+)
+_ATTENTION_RESIDUAL_CLASSES = (
+    inkling2_modeling.Inkling2BlockAttentionResidual,
+    inkling2_loop_modeling.Inkling2LoopBlockAttentionResidual,
+    inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual,
+)
 
 # Set on the forward's ``position_ids``: per kernel size, the convolution taps that cross a document start, and
 # whether a row restarts.
@@ -359,8 +378,60 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
 
 
+def softcapped_glu_layouts(model: nn.Module) -> set[tuple[torch.device, torch.dtype, int]]:
+    """``(device, dtype, width)`` of each upstream expert bank of ``model``, its ``act_fn`` the softcapped SwiGLU."""
+    return {
+        (module.gate_up_proj.device, module.gate_up_proj.dtype, module.intermediate_dim)
+        for module in model.modules()
+        if isinstance(getattr(module, "act_fn", None), _SOFTCAPPED_SWIGLU_CLASSES)
+        and isinstance(getattr(module, "gate_up_proj", None), torch.Tensor)
+    }
+
+
+def warm_softcapped_glu(model: nn.Module) -> None:
+    """Compile the softcapped SwiGLU kernel pair each CUDA expert bank of ``model`` runs, in its weights' dtype, so no
+    step compiles one. Rank-local, no collective; a no-op with the knob off. An EP layer warms its own activation."""
+    if not fused_softcapped_glu_enabled() or not torch.cuda.is_available():
+        return
+    for device, dtype, width in sorted(softcapped_glu_layouts(model), key=str):
+        if device.type == "cuda":
+            warm_softcapped_glu_kernels(device, dtype, width)
+
+
+def attention_residual_layouts(model: nn.Module) -> set[tuple[torch.device, int, int, float]]:
+    """``(device, query count, hidden size, norm eps)`` of each block and message attention residual of ``model``."""
+    return {
+        (
+            module.query.device,
+            1 if module.query.dim() == 1 else module.query.shape[-2],
+            module.query.shape[-1],
+            _unweighted_norm_epsilon(module.norm),
+        )
+        for module in model.modules()
+        if isinstance(module, _ATTENTION_RESIDUAL_CLASSES)
+    }
+
+
+def warm_attention_residuals(model: nn.Module) -> None:
+    """Compile the attention residual kernel pair each CUDA residual of ``model`` runs, so no step compiles one: its
+    blocks at the input embeddings' dtype, which the decoder's states carry, and its partial state at that dtype and
+    at fp32, as the MLP input upcasts it. Rank-local, no collective; a no-op with the knob off or no input embeddings."""
+    if not fused_block_residual_enabled() or not torch.cuda.is_available():
+        return
+    layouts = [layout for layout in attention_residual_layouts(model) if layout[0].type == "cuda"]
+    get_input_embeddings = getattr(model, "get_input_embeddings", None)
+    if not layouts or get_input_embeddings is None:
+        return
+    dtype = get_input_embeddings().weight.dtype
+    for device, n_queries, hidden, eps in sorted(layouts, key=str):
+        for partial_dtype in dict.fromkeys((dtype, torch.float32)):
+            warm_block_residual_kernels(device, dtype, partial_dtype, n_queries, hidden, eps)
+
+
 def apply_inkling2_patches() -> None:
-    """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
+    """Inkling 2's and Inkling-2-Mini's modules, each patched once, and the load-time warm-ups of their kernels."""
+    register_kernel_warmup(warm_softcapped_glu)
+    register_kernel_warmup(warm_attention_residuals)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
