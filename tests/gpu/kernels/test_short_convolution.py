@@ -4,6 +4,7 @@ states, with and without a padding mask and on a packed row, and the patched mod
 gradients of the states, the dynamic input and every tap weight, a frozen tap weight getting none. Each case drives
 the backward with a fixed random upstream gradient, so every term of the gradient carries its real scale."""
 
+from contextlib import contextmanager
 from unittest.mock import patch
 
 import torch
@@ -54,8 +55,9 @@ def _states(batch, n, width, heads, dtype, weight_dtype, seed, strided):
     def draw(*shape):
         return torch.randn(*shape, generator=generator, device="cuda")
 
-    wide = draw(batch, n, 2 * width) * 2
-    hidden = (wide[..., 1 : width + 1] if strided else wide[..., :width].contiguous()).to(dtype)
+    # Cast before slicing: ``.to`` of a strided slice returns a contiguous copy.
+    wide = (draw(batch, n, 2 * width) * 2).to(dtype)
+    hidden = wide[..., 1 : width + 1] if strided else wide[..., :width].contiguous()
     dynamic = draw(batch, n, heads * KERNEL_SIZE).to(weight_dtype)
     mask = torch.rand(batch, n, generator=generator, device="cuda") > 0.2
     weight = draw(width, 1, KERNEL_SIZE).to(weight_dtype)
@@ -64,8 +66,9 @@ def _states(batch, n, width, heads, dtype, weight_dtype, seed, strided):
 
 
 def _fwd_bwd(fn, tensors, grad, trained):
-    """``fn``'s output and the gradients of each of ``tensors`` ``trained`` marks."""
-    leaves = [t.detach().clone().requires_grad_(flag) for t, flag in zip(tensors, trained, strict=True)]
+    """``fn``'s output and the gradients of each of ``tensors`` ``trained`` marks. The leaves keep the tensors'
+    strides: a clone of a strided slice would be contiguous."""
+    leaves = [t.detach().requires_grad_(flag) for t, flag in zip(tensors, trained, strict=True)]
     out = fn(*leaves)
     out.backward(grad)
     return (out.detach(), *(leaf.grad for leaf in leaves if leaf.requires_grad))
@@ -85,6 +88,8 @@ def test_kernels_match_eager(dtype, weight_dtype, tol, width, heads, n, strided,
     hidden, dynamic, mask, weight, static, grad = _states(
         batch, n, width, heads, dtype, weight_dtype, width + n, strided
     )
+    if strided and n > 1:
+        assert hidden.stride(1) == 2 * width and hidden.storage_offset() == 1
     conv_mask = mask if masked else None
     positions = _positions(n) if packed else None
     label = f"{dtype}/{weight_dtype} W{width} N{n}"
@@ -147,77 +152,109 @@ def test_runs_are_bit_identical():
             assert torch.equal(a, b)
 
 
-def _counting(classes, calls):
-    applies = {cls: cls.apply for cls in classes}
+@contextmanager
+def _kernel_calls():
+    """Counts the kernel pairs' ``apply`` calls made inside the block."""
+    calls = {"n": 0}
 
-    def counting(cls):
-        def apply(*args):
+    def counting(apply):
+        def counted(*args):
             calls["n"] += 1
-            return applies[cls](*args)
+            return apply(*args)
 
-        return apply
+        return counted
 
-    return [patch.object(cls, "apply", counting(cls)) for cls in classes]
+    patches = [
+        patch.object(cls, "apply", counting(cls.apply))
+        for cls in (_FusedShortConvolution, _FusedDynamicShortConvolution)
+    ]
+    for p in patches:
+        p.start()
+    try:
+        yield calls
+    finally:
+        for p in patches:
+            p.stop()
 
 
-def _module_fwd_bwd(module, hidden, dynamic_input, grad, positions):
-    """The output and the gradients of the states, the dynamic input and every trainable weight of ``module``."""
+def _module_fwd_bwd(module, hidden, dynamic_input, grad, conv_mask, positions):
+    """The output and the gradients of the states, the dynamic input and every trainable weight of ``module``. The
+    states keep their strides."""
     module.zero_grad(set_to_none=True)
     module.document_positions = positions
-    leaves = hidden.clone().requires_grad_(True), dynamic_input.clone().requires_grad_(True)
-    out = module(leaves[0], leaves[1])
+    leaves = hidden.detach().requires_grad_(True), dynamic_input.detach().requires_grad_(True)
+    out = module(leaves[0], leaves[1], conv_mask=conv_mask)
     out.backward(grad)
     grads = [leaf.grad for leaf in leaves if leaf.grad is not None]
     return out.detach(), *grads, *(p.grad for p in module.parameters() if p.requires_grad)
 
 
+# (state dtype, tap dtype, tolerance): the last is Mini's K/V and sublayer convolutions, fp32 taps on bf16 states.
+MODULE_DTYPES = (
+    (torch.bfloat16, torch.bfloat16, 1e-2),
+    (torch.float32, torch.float32, 2e-5),
+    (torch.float32, torch.bfloat16, 2e-5),
+    (torch.bfloat16, torch.float32, 1e-2),
+)
+# (batch, masked, packed): packed documents run as one [1, N] row.
+MODULE_LAYOUTS = ((1, False, False), (2, True, False), (1, True, True))
+
+
 def test_patched_convolutions_take_the_kernels_and_match_upstream():
-    """Under bf16 and fp32 weights, on one document and on a packed row, with the taps trained and frozen; under
-    autocast they run upstream's forward."""
+    """The patched modules against themselves with the switch off (upstream's forward, or on a packed row upstream's
+    ops less the crossing taps): strided states, every state and tap dtype mix, a padding mask over two rows, a packed
+    row, the taps trained and frozen. Each takes its kernel pair once; under autocast neither does."""
     inkling2_family.apply_inkling2_patches()
-    width, heads, n = 1024, 8, 333
-    for weight_dtype, tol in ((torch.bfloat16, 1e-2), (torch.float32, 2e-5)):
-        for packed in (False, True):
+    width, heads, n, input_width = 1024, 8, 333, 2304
+    for dtype, weight_dtype, tol in MODULE_DTYPES:
+        for batch, masked, packed in MODULE_LAYOUTS:
             for frozen in (False, True):
                 torch.manual_seed(0)
                 static = Inkling2ShortConvolution(width, KERNEL_SIZE, layer_idx=0, conv_idx=0).cuda().to(weight_dtype)
-                dynamic = Inkling2DynamicShortConvolution(width, 2304, heads, KERNEL_SIZE, layer_idx=0, conv_idx=0)
+                dynamic = Inkling2DynamicShortConvolution(
+                    width, input_width, heads, KERNEL_SIZE, layer_idx=0, conv_idx=0
+                )
                 dynamic = dynamic.cuda().to(weight_dtype)
                 with torch.no_grad():
                     dynamic.static_weight.normal_()
                 if frozen:
                     static.conv1d.weight.requires_grad_(False)
                     dynamic.static_weight.requires_grad_(False)
-                hidden = torch.randn(1, n, width, device="cuda").to(weight_dtype)
-                dynamic_input = torch.randn(1, n, 2304, device="cuda").to(weight_dtype)
-                grad = torch.randn(1, n, width, device="cuda").to(weight_dtype)
+                hidden = torch.randn(batch, n, 2 * width, device="cuda").to(dtype)[..., 1 : width + 1]
+                dynamic_input = torch.randn(batch, n, input_width, device="cuda").to(weight_dtype)
+                grad = torch.randn(batch, n, width, device="cuda").to(dtype)
+                conv_mask = torch.rand(batch, n, device="cuda") > 0.2 if masked else None
                 positions = _positions(n) if packed else None
                 for module in (static, dynamic):
-                    label = f"{type(module).__name__} {weight_dtype} packed={packed} frozen={frozen}"
-                    calls = {"n": 0}
-                    patches = _counting((_FusedShortConvolution, _FusedDynamicShortConvolution), calls)
-                    for p in patches:
-                        p.start()
-                    try:
-                        fused = _module_fwd_bwd(module, hidden, dynamic_input, grad, positions)
-                    finally:
-                        for p in patches:
-                            p.stop()
+                    label = (
+                        f"{type(module).__name__} {dtype}/{weight_dtype} batch={batch} masked={masked} "
+                        f"packed={packed} frozen={frozen}"
+                    )
+                    with _kernel_calls() as calls:
+                        fused = _module_fwd_bwd(module, hidden, dynamic_input, grad, conv_mask, positions)
                     assert calls["n"] == 1, f"{label}: the patched module did not take its kernel pair on CUDA"
                     with patch.object(inkling2_family, "fused_short_convolution_enabled", lambda: False):
-                        eager = _module_fwd_bwd(module, hidden, dynamic_input, grad, positions)
+                        eager = _module_fwd_bwd(module, hidden, dynamic_input, grad, conv_mask, positions)
                     _assert_close(fused, eager, tol, label)
-                    calls["n"] = 0
-                    patches = _counting((_FusedShortConvolution, _FusedDynamicShortConvolution), calls)
-                    for p in patches:
-                        p.start()
-                    try:
-                        with torch.autocast("cuda", dtype=torch.bfloat16):
-                            _module_fwd_bwd(module, hidden, dynamic_input, grad, positions)
-                    finally:
-                        for p in patches:
-                            p.stop()
+                    with _kernel_calls() as calls, torch.autocast("cuda", dtype=torch.bfloat16):
+                        _module_fwd_bwd(module, hidden, dynamic_input, grad, conv_mask, positions)
                     assert calls["n"] == 0, f"{label}: autocast took the kernel pair"
+
+
+def test_a_differentiable_mask_is_refused():
+    """The backwards give the padding mask no gradient, so a mask that wants one fails loud."""
+    hidden, dynamic, mask, weight, static, _ = _states(1, 8, 64, 2, torch.float32, torch.float32, 2, False)
+    conv_mask = mask.float().requires_grad_(True)
+    for call in (
+        lambda: fused_short_convolution(hidden, weight, conv_mask),
+        lambda: fused_dynamic_short_convolution(hidden, dynamic, static, 2, conv_mask),
+    ):
+        try:
+            call()
+        except ValueError as error:
+            assert "conv_mask requires grad" in str(error)
+        else:
+            raise AssertionError("a differentiable conv_mask passed silently")
 
 
 def test_seq_idx_is_refused():
@@ -228,7 +265,7 @@ def test_seq_idx_is_refused():
     try:
         module(hidden, seq_idx=torch.zeros(1, 8, dtype=torch.int32, device="cuda"))
     except ValueError as error:
-        assert "seq_idx" in str(error)
+        assert "never sets seq_idx" in str(error)
     else:
         raise AssertionError("seq_idx passed silently")
 
@@ -263,6 +300,7 @@ def run(ctx) -> dict:
         "patched_convolutions_take_the_kernels_and_match_upstream",
         test_patched_convolutions_take_the_kernels_and_match_upstream,
     )
+    record_check(checks, "a_differentiable_mask_is_refused", test_a_differentiable_mask_is_refused)
     record_check(checks, "seq_idx_is_refused", test_seq_idx_is_refused)
     return {"checks": checks}
 

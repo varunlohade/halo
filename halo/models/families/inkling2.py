@@ -294,9 +294,9 @@ def _layer_crossing_taps(convolution, hidden_states: torch.Tensor) -> tuple[tupl
     return taps
 
 
-def _fused_convolution_positions(convolution, hidden_states, cache, kwargs, taps) -> tuple[bool, torch.Tensor | None]:
-    """Whether the full-sequence forward runs the kernel pair (CUDA, knob on, no autocast, under which it runs
-    upstream's forward as is), and the positions its taps stop at, on a packed row only."""
+def _runs_fused(hidden_states, cache, kwargs) -> bool:
+    """Whether a full-sequence forward runs its kernel pair: CUDA, knob on, no autocast. Otherwise it runs the eager
+    path below, upstream's forward or, on a packed row, the eager correction."""
     fused = (
         cache is None
         and hidden_states.is_cuda
@@ -305,10 +305,10 @@ def _fused_convolution_positions(convolution, hidden_states, cache, kwargs, taps
     )
     if fused and kwargs.get("seq_idx") is not None:
         raise ValueError(
-            "the fused short convolutions stop their taps at document starts from position_ids, not seq_idx; "
-            "packed documents run as one [1, N] row."
+            "the fused short convolutions stop their taps at document starts from position_ids, not seq_idx: Halo "
+            "never sets seq_idx for Inkling 2, whose packed documents run as one [1, N] row."
         )
-    return fused, convolution.document_positions if taps else None
+    return fused
 
 
 def _short_convolution_forward(upstream):
@@ -319,10 +319,10 @@ def _short_convolution_forward(upstream):
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
-        fused, positions = _fused_convolution_positions(self, hidden_states, cache, kwargs, taps)
-        if fused:
+        if _runs_fused(hidden_states, cache, kwargs):
             if self.conv1d.bias is not None:
                 raise ValueError("the fused short convolution takes no bias; upstream builds its conv1d without one")
+            positions = self.document_positions if taps else None
             return fused_short_convolution(hidden_states, self.conv1d.weight, conv_mask, positions)
         if not taps:
             return upstream(
@@ -357,8 +357,8 @@ def _dynamic_short_convolution_forward(upstream):
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
-        fused, positions = _fused_convolution_positions(self, hidden_states, cache, kwargs, taps)
-        if fused:
+        if _runs_fused(hidden_states, cache, kwargs):
+            positions = self.document_positions if taps else None
             dynamic_weights = self.weight_proj(dynamic_input)
             return fused_dynamic_short_convolution(
                 hidden_states, dynamic_weights, self.static_weight, self.num_heads, conv_mask, positions

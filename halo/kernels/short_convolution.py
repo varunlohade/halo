@@ -7,6 +7,7 @@ from the saved states and taps; tap gradients go through per-program fp32 partia
 from __future__ import annotations
 
 import math
+from functools import cache
 
 import torch
 import torch.nn.functional as F
@@ -30,6 +31,7 @@ def fused_short_convolution_enabled() -> bool:
     return _FUSED_SHORT_CONVOLUTION_ENABLED
 
 
+@cache
 def _inverse_scale(n_terms: int) -> float:
     """``1 / sqrt(n_terms)`` rounded as torch's CUDA division by a Python scalar rounds it: the fp32 reciprocal of the
     fp32 divisor."""
@@ -421,13 +423,19 @@ def _tokens(hidden: torch.Tensor, *taps: torch.Tensor) -> torch.Tensor:
 
 
 def _row_markers(
-    hidden: torch.Tensor, conv_mask: torch.Tensor | None, positions: torch.Tensor | None
+    hidden: torch.Tensor, conv_mask: torch.Tensor | None, positions: torch.Tensor | None, mask_needs_grad: bool
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """The fp32 ``[B, T]`` padding mask and the int64 ``[T]`` positions the kernels read, empty when absent."""
+    """The fp32 ``[B, T]`` padding mask and the int64 ``[T]`` positions the kernels read, empty when absent. A mask
+    that wants a gradient is refused: the backwards give it none."""
     batch, seq_len, _ = hidden.shape
     if conv_mask is None:
         mask = torch.empty(0, device=hidden.device, dtype=torch.float32)
     else:
+        if mask_needs_grad:
+            raise ValueError(
+                "conv_mask requires grad: the fused short convolution's backward gives the padding mask no gradient; "
+                "a differentiable mask runs with HALO_FUSED_SHORT_CONVOLUTION=0"
+            )
         if conv_mask.dtype not in _MASK_DTYPES:
             raise ValueError(f"conv_mask of dtype {conv_mask.dtype}: the fused short convolution takes {_MASK_DTYPES}")
         mask = conv_mask.to(torch.float32).expand(batch, seq_len)
@@ -456,7 +464,7 @@ class _FusedShortConvolution(torch.autograd.Function):
         if weight.shape != (width, 1, kernel_size):
             raise ValueError(f"taps of shape {tuple(weight.shape)} for {width} channels: expected [C, 1, K]")
         taps = weight.contiguous()
-        mask, pos = _row_markers(x, conv_mask, positions)
+        mask, pos = _row_markers(x, conv_mask, positions, ctx.needs_input_grad[2])
         out = torch.empty((batch, seq_len, width), device=x.device, dtype=x.dtype)
         inv_scale = _inverse_scale(kernel_size + 1)
         if out.numel():
@@ -481,13 +489,13 @@ class _FusedShortConvolution(torch.autograd.Function):
                 num_warps=_WARPS,
             )
         ctx.save_for_backward(x, taps, mask, pos)
-        ctx.flags = (int(conv_mask is not None), int(positions is not None), inv_scale, weight.dtype)
+        ctx.flags = (int(conv_mask is not None), int(positions is not None), inv_scale)
         return out
 
     @staticmethod
     def backward(ctx, grad_out):
         x, taps, mask, pos = ctx.saved_tensors
-        has_mask, has_positions, inv_scale, weight_dtype = ctx.flags
+        has_mask, has_positions, inv_scale = ctx.flags
         batch, seq_len, width = x.shape
         kernel_size = taps.shape[-1]
         need_dw = ctx.needs_input_grad[1]
@@ -519,7 +527,7 @@ class _FusedShortConvolution(torch.autograd.Function):
                 NEED_DW=need_dw,
                 num_warps=_WARPS,
             )
-        d_weight = dw.sum(0).to(weight_dtype).view(width, 1, kernel_size) if need_dw else None
+        d_weight = dw.sum(0).to(taps.dtype).view(width, 1, kernel_size) if need_dw else None
         return dx, d_weight, None, None
 
 
@@ -546,7 +554,7 @@ class _FusedDynamicShortConvolution(torch.autograd.Function):
             )
         dyn = dynamic_weights if dynamic_weights.stride(-1) == 1 else dynamic_weights.contiguous()
         static = static_weight.contiguous()
-        mask, pos = _row_markers(x, conv_mask, positions)
+        mask, pos = _row_markers(x, conv_mask, positions, ctx.needs_input_grad[4])
         head_dim = width // num_heads
         block_t, block_d = _head_tile(head_dim)
         out = torch.empty((batch, seq_len, width), device=x.device, dtype=x.dtype)
@@ -577,21 +585,19 @@ class _FusedDynamicShortConvolution(torch.autograd.Function):
             )
         ctx.save_for_backward(x, dyn, static, mask, pos)
         ctx.flags = (num_heads, int(conv_mask is not None), int(positions is not None), inv_scale)
-        ctx.dtypes = (dynamic_weights.dtype, static_weight.dtype)
         return out
 
     @staticmethod
     def backward(ctx, grad_out):
         x, dyn, static, mask, pos = ctx.saved_tensors
         num_heads, has_mask, has_positions, inv_scale = ctx.flags
-        dyn_dtype, static_dtype = ctx.dtypes
         batch, seq_len, width = x.shape
         kernel_size = static.shape[0]
         head_dim = width // num_heads
         block_t, block_d = _head_tile(head_dim)
         need_ds = ctx.needs_input_grad[2]
         dx = torch.empty((batch, seq_len, width), device=x.device, dtype=x.dtype)
-        ddyn = torch.empty((batch, seq_len, num_heads * kernel_size), device=x.device, dtype=dyn_dtype)
+        ddyn = torch.empty((batch, seq_len, num_heads * kernel_size), device=x.device, dtype=dyn.dtype)
         n_programs = triton.cdiv(seq_len, block_t * _CHUNKS)
         ds = _partials(n_programs if need_ds else 0, batch, kernel_size, width, device=x.device)
         if dx.numel():
@@ -625,7 +631,7 @@ class _FusedDynamicShortConvolution(torch.autograd.Function):
                 NEED_DSTATIC=need_ds,
                 num_warps=_WARPS,
             )
-        d_static = ds.sum(0).to(static_dtype) if need_ds else None
+        d_static = ds.sum(0).to(static.dtype) if need_ds else None
         return dx, ddyn if ctx.needs_input_grad[1] else None, d_static, None, None, None
 
 
