@@ -19,8 +19,6 @@ from halo.env import env_flag
 _FUSED_SHORT_CONVOLUTION_ENABLED = env_flag("HALO_FUSED_SHORT_CONVOLUTION", True)
 _BLOCK_T = 32
 _BLOCK_C = 128
-# Token blocks one backward program walks, so the tap-gradient partials are ``T / 256`` rows, not ``T / 32``.
-_CHUNKS = 8
 _WARPS = 4
 # A padding mask whose product with fp32 states promotes past fp32 would not round as upstream's does.
 _MASK_DTYPES = (torch.bool, torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
@@ -238,7 +236,6 @@ def _static_bwd_kernel(
     K_PAD: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BLOCK_C: tl.constexpr,
-    CHUNKS: tl.constexpr,
     NEED_DW: tl.constexpr,
 ):
     b = tl.program_id(2).to(tl.int64)
@@ -249,35 +246,34 @@ def _static_bwd_kernel(
     mask_row = mask_ptr + b * stride_mb
     taps = tl.arange(0, K_PAD)
     dw = tl.zeros([K_PAD, BLOCK_C], tl.float32)
-    for chunk in tl.static_range(CHUNKS):
-        t = (pid_t * CHUNKS + chunk) * BLOCK_T + tl.arange(0, BLOCK_T)
-        in_seq = t < seq_len
-        here = in_seq[:, None] & col_mask[None, :]
-        rows = (b * seq_len + t)[:, None] * width
-        scaled = tl.load(dout_ptr + rows + cols[None, :], mask=here, other=0.0).to(tl.float32) * inv_scale
-        # The outputs that read token t: output t + l through its tap at lag l.
-        back = tl.zeros([BLOCK_T, BLOCK_C], tl.float32)
+    t = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+    in_seq = t < seq_len
+    here = in_seq[:, None] & col_mask[None, :]
+    rows = (b * seq_len + t)[:, None] * width
+    scaled = tl.load(dout_ptr + rows + cols[None, :], mask=here, other=0.0).to(tl.float32) * inv_scale
+    # The outputs that read token t: output t + l through its tap at lag l.
+    back = tl.zeros([BLOCK_T, BLOCK_C], tl.float32)
+    for j in tl.static_range(K):
+        lag = K - 1 - j
+        dst = t + lag
+        reads = dst < seq_len
+        pos_dst = tl.load(pos_ptr + dst, mask=reads & (has_positions != 0), other=K)
+        reads = reads & (pos_dst >= lag)
+        dst_offsets = (b * seq_len + dst)[:, None] * width + cols[None, :]
+        g = tl.load(dout_ptr + dst_offsets, mask=reads[:, None] & col_mask[None, :], other=0.0).to(tl.float32)
+        w = tl.load(w_ptr + cols * K + j, mask=col_mask, other=0.0).to(tl.float32)
+        back += w[None, :] * (g * inv_scale)
+    keep = tl.load(mask_row + t, mask=in_seq & (has_mask != 0), other=1.0)
+    dx = scaled + keep[:, None] * back
+    tl.store(dx_ptr + rows + cols[None, :], dx.to(dx_ptr.dtype.element_ty), mask=here)
+    if NEED_DW:
+        pos = tl.load(pos_ptr + t, mask=in_seq & (has_positions != 0), other=K)
         for j in tl.static_range(K):
             lag = K - 1 - j
-            dst = t + lag
-            reads = dst < seq_len
-            pos_dst = tl.load(pos_ptr + dst, mask=reads & (has_positions != 0), other=K)
-            reads = reads & (pos_dst >= lag)
-            dst_offsets = (b * seq_len + dst)[:, None] * width + cols[None, :]
-            g = tl.load(dout_ptr + dst_offsets, mask=reads[:, None] & col_mask[None, :], other=0.0).to(tl.float32)
-            w = tl.load(w_ptr + cols * K + j, mask=col_mask, other=0.0).to(tl.float32)
-            back += w[None, :] * (g * inv_scale)
-        keep = tl.load(mask_row + t, mask=in_seq & (has_mask != 0), other=1.0)
-        dx = scaled + keep[:, None] * back
-        tl.store(dx_ptr + rows + cols[None, :], dx.to(dx_ptr.dtype.element_ty), mask=here)
-        if NEED_DW:
-            pos = tl.load(pos_ptr + t, mask=in_seq & (has_positions != 0), other=K)
-            for j in tl.static_range(K):
-                lag = K - 1 - j
-                src = t - lag
-                tap = in_seq & (src >= 0) & (pos >= lag)
-                context = _context(x_row, mask_row, src, cols, tap, col_mask, stride_xt, has_mask)
-                dw += tl.where(taps[:, None] == j, tl.sum(scaled * context, axis=0)[None, :], 0.0)
+            src = t - lag
+            tap = in_seq & (src >= 0) & (pos >= lag)
+            context = _context(x_row, mask_row, src, cols, tap, col_mask, stride_xt, has_mask)
+            dw += tl.where(taps[:, None] == j, tl.sum(scaled * context, axis=0)[None, :], 0.0)
     if NEED_DW:
         partial = b * tl.num_programs(0) + pid_t
         dw_offsets = partial * width * K + cols[None, :] * K + taps[:, None]
@@ -361,7 +357,6 @@ def _dynamic_bwd_kernel(
     K_PAD: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BLOCK_D: tl.constexpr,
-    CHUNKS: tl.constexpr,
     NEED_DSTATIC: tl.constexpr,
 ):
     b = tl.program_id(2).to(tl.int64)
@@ -375,35 +370,34 @@ def _dynamic_bwd_kernel(
     dyn_row = dyn_ptr + b * stride_db + head * K
     taps = tl.arange(0, K_PAD)
     ds = tl.zeros([K_PAD, BLOCK_D], tl.float32)
-    for chunk in tl.static_range(CHUNKS):
-        t = (pid_t * CHUNKS + chunk) * BLOCK_T + tl.arange(0, BLOCK_T)
-        in_seq = t < seq_len
-        here = in_seq[:, None] & col_mask[None, :]
-        rows = (b * seq_len + t)[:, None] * width
-        scaled = tl.load(dout_ptr + rows + cols[None, :], mask=here, other=0.0).to(tl.float32) * inv_scale
-        back = tl.zeros([BLOCK_T, BLOCK_D], tl.float32)
-        for lag in tl.static_range(K):
-            dst = t + lag
-            reads = dst < seq_len
-            pos_dst = tl.load(pos_ptr + dst, mask=reads & (has_positions != 0), other=K)
-            static = tl.load(s_ptr + lag * width + cols, mask=col_mask, other=0.0).to(tl.float32)
-            dynamic = tl.load(dyn_row + dst.to(tl.int64) * stride_dt + lag, mask=reads, other=0.0).to(tl.float32)
-            reads = reads & (pos_dst >= lag)
-            dst_offsets = (b * seq_len + dst)[:, None] * width + cols[None, :]
-            g = tl.load(dout_ptr + dst_offsets, mask=reads[:, None] & col_mask[None, :], other=0.0).to(tl.float32)
-            back += (static[None, :] + dynamic[:, None]) * (g * inv_scale)
-        keep = tl.load(mask_row + t, mask=in_seq & (has_mask != 0), other=1.0)
-        dx = scaled + keep[:, None] * back
-        tl.store(dx_ptr + rows + cols[None, :], dx.to(dx_ptr.dtype.element_ty), mask=here)
-        pos = tl.load(pos_ptr + t, mask=in_seq & (has_positions != 0), other=K)
-        ddyn_rows = ddyn_ptr + (b * seq_len + t) * dyn_width + head * K
-        for lag in tl.static_range(K):
-            src = t - lag
-            tap = in_seq & (src >= 0) & (pos >= lag)
-            products = scaled * _context(x_row, mask_row, src, cols, tap, col_mask, stride_xt, has_mask)
-            tl.store(ddyn_rows + lag, tl.sum(products, axis=1).to(ddyn_ptr.dtype.element_ty), mask=in_seq)
-            if NEED_DSTATIC:
-                ds += tl.where(taps[:, None] == lag, tl.sum(products, axis=0)[None, :], 0.0)
+    t = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+    in_seq = t < seq_len
+    here = in_seq[:, None] & col_mask[None, :]
+    rows = (b * seq_len + t)[:, None] * width
+    scaled = tl.load(dout_ptr + rows + cols[None, :], mask=here, other=0.0).to(tl.float32) * inv_scale
+    back = tl.zeros([BLOCK_T, BLOCK_D], tl.float32)
+    for lag in tl.static_range(K):
+        dst = t + lag
+        reads = dst < seq_len
+        pos_dst = tl.load(pos_ptr + dst, mask=reads & (has_positions != 0), other=K)
+        static = tl.load(s_ptr + lag * width + cols, mask=col_mask, other=0.0).to(tl.float32)
+        dynamic = tl.load(dyn_row + dst.to(tl.int64) * stride_dt + lag, mask=reads, other=0.0).to(tl.float32)
+        reads = reads & (pos_dst >= lag)
+        dst_offsets = (b * seq_len + dst)[:, None] * width + cols[None, :]
+        g = tl.load(dout_ptr + dst_offsets, mask=reads[:, None] & col_mask[None, :], other=0.0).to(tl.float32)
+        back += (static[None, :] + dynamic[:, None]) * (g * inv_scale)
+    keep = tl.load(mask_row + t, mask=in_seq & (has_mask != 0), other=1.0)
+    dx = scaled + keep[:, None] * back
+    tl.store(dx_ptr + rows + cols[None, :], dx.to(dx_ptr.dtype.element_ty), mask=here)
+    pos = tl.load(pos_ptr + t, mask=in_seq & (has_positions != 0), other=K)
+    ddyn_rows = ddyn_ptr + (b * seq_len + t) * dyn_width + head * K
+    for lag in tl.static_range(K):
+        src = t - lag
+        tap = in_seq & (src >= 0) & (pos >= lag)
+        products = scaled * _context(x_row, mask_row, src, cols, tap, col_mask, stride_xt, has_mask)
+        tl.store(ddyn_rows + lag, tl.sum(products, axis=1).to(ddyn_ptr.dtype.element_ty), mask=in_seq)
+        if NEED_DSTATIC:
+            ds += tl.where(taps[:, None] == lag, tl.sum(products, axis=0)[None, :], 0.0)
     if NEED_DSTATIC:
         partial = b * tl.num_programs(0) + pid_t
         ds_offsets = partial * K * width + taps[:, None] * width + cols[None, :]
@@ -500,7 +494,7 @@ class _FusedShortConvolution(torch.autograd.Function):
         kernel_size = taps.shape[-1]
         need_dw = ctx.needs_input_grad[1]
         dx = torch.empty((batch, seq_len, width), device=x.device, dtype=x.dtype)
-        n_programs = triton.cdiv(seq_len, _BLOCK_T * _CHUNKS)
+        n_programs = triton.cdiv(seq_len, _BLOCK_T)
         dw = _partials(n_programs if need_dw else 0, batch, width, kernel_size, device=x.device)
         if dx.numel():
             _static_bwd_kernel[(n_programs, triton.cdiv(width, _BLOCK_C), batch)](
@@ -523,7 +517,6 @@ class _FusedShortConvolution(torch.autograd.Function):
                 K_PAD=triton.next_power_of_2(kernel_size),
                 BLOCK_T=_BLOCK_T,
                 BLOCK_C=_BLOCK_C,
-                CHUNKS=_CHUNKS,
                 NEED_DW=need_dw,
                 num_warps=_WARPS,
             )
@@ -598,7 +591,7 @@ class _FusedDynamicShortConvolution(torch.autograd.Function):
         need_ds = ctx.needs_input_grad[2]
         dx = torch.empty((batch, seq_len, width), device=x.device, dtype=x.dtype)
         ddyn = torch.empty((batch, seq_len, num_heads * kernel_size), device=x.device, dtype=dyn.dtype)
-        n_programs = triton.cdiv(seq_len, block_t * _CHUNKS)
+        n_programs = triton.cdiv(seq_len, block_t)
         ds = _partials(n_programs if need_ds else 0, batch, kernel_size, width, device=x.device)
         if dx.numel():
             _dynamic_bwd_kernel[(n_programs, num_heads, batch)](
@@ -627,7 +620,6 @@ class _FusedDynamicShortConvolution(torch.autograd.Function):
                 K_PAD=triton.next_power_of_2(kernel_size),
                 BLOCK_T=block_t,
                 BLOCK_D=block_d,
-                CHUNKS=_CHUNKS,
                 NEED_DSTATIC=need_ds,
                 num_warps=_WARPS,
             )
