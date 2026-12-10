@@ -1,7 +1,8 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
 gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
 stop at the start of each packed document, the block and message attention residuals as plain matmuls, and on CUDA
-the attention residuals, the softcapped SwiGLU and Mini's message gate on Triton kernel pairs."""
+the attention residuals, the softcapped SwiGLU, Mini's message gate and the attention L2 clips on Triton kernel
+pairs."""
 
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ from halo.kernels.block_residual import (
     fused_block_residual_enabled,
     warm_block_residual_kernels,
 )
+from halo.kernels.l2_clip import fused_l2_clip, fused_l2_clip_enabled, warm_l2_clip_kernels
 from halo.kernels.message_gate import (
     fused_gate_input,
     fused_gate_mix,
@@ -46,10 +48,30 @@ UPSTREAM_LOOP_GET_RELATIVE_DISTANCE = inkling2_loop_modeling.get_relative_distan
 UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual.forward
 UPSTREAM_MESSAGE_GATE_FORWARD = inkling2_loop_modeling.Inkling2LoopMessageGate.forward
 UPSTREAM_SOFTCAPPED_SWIGLU_FORWARD = inkling2_modeling.Inkling2SoftcappedSwiGLU.forward
+# Per class prefix (``Inkling2``, ``Inkling2Loop``).
+UPSTREAM_L2_CLIP_FORWARDS = {
+    prefix: getattr(modeling, f"{prefix}L2Clip").forward
+    for modeling, prefix in ((inkling2_modeling, "Inkling2"), (inkling2_loop_modeling, "Inkling2Loop"))
+}
+UPSTREAM_SCALED_L2_CLIP_FORWARDS = {
+    prefix: getattr(modeling, f"{prefix}ScaledL2Clip").forward
+    for modeling, prefix in ((inkling2_modeling, "Inkling2"), (inkling2_loop_modeling, "Inkling2Loop"))
+}
+UPSTREAM_LOG_SCALED_L2_CLIP_FORWARDS = {
+    prefix: getattr(modeling, f"{prefix}LogScaledL2Clip").forward
+    for modeling, prefix in ((inkling2_modeling, "Inkling2"), (inkling2_loop_modeling, "Inkling2Loop"))
+}
 
 _SOFTCAPPED_SWIGLU_CLASSES = (
     inkling2_modeling.Inkling2SoftcappedSwiGLU,
     inkling2_loop_modeling.Inkling2LoopSoftcappedSwiGLU,
+)
+_L2_CLIP_CLASSES = (inkling2_modeling.Inkling2L2Clip, inkling2_loop_modeling.Inkling2LoopL2Clip)
+_SCALED_L2_CLIP_CLASSES = (
+    inkling2_modeling.Inkling2ScaledL2Clip,
+    inkling2_modeling.Inkling2LogScaledL2Clip,
+    inkling2_loop_modeling.Inkling2LoopScaledL2Clip,
+    inkling2_loop_modeling.Inkling2LoopLogScaledL2Clip,
 )
 _ATTENTION_RESIDUAL_CLASSES = (
     inkling2_modeling.Inkling2BlockAttentionResidual,
@@ -110,6 +132,52 @@ def _softcapped_swiglu_forward(upstream):
         if gate.is_cuda and fused_softcapped_glu_enabled():
             return fused_softcapped_silu_mul(gate, up, self.gate_softcap.softcap, self.up_softcap.softcap)
         return upstream(self, gate, up)
+
+    return forward
+
+
+def _takes_fused_l2_clip(hidden_states: torch.Tensor) -> bool:
+    """CUDA states with the knob on. Under autocast the clips run upstream's ops, as the message gate does."""
+    return (
+        hidden_states.is_cuda and fused_l2_clip_enabled() and not torch.is_autocast_enabled(hidden_states.device.type)
+    )
+
+
+def _l2_clip_forward(upstream):
+    """The keys' ``L2Clip`` on the fused kernel pair, else upstream's ops."""
+
+    @functools.wraps(upstream)
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if _takes_fused_l2_clip(hidden_states):
+            return fused_l2_clip(hidden_states, None, self.threshold)
+        return upstream(self, hidden_states)
+
+    return forward
+
+
+def _scaled_l2_clip_forward(upstream):
+    """The queries' and relative states' ``ScaledL2Clip`` on the fused kernel pair, its scale read in place, else
+    upstream's ops."""
+
+    @functools.wraps(upstream)
+    def forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor | None = None) -> torch.Tensor:
+        if _takes_fused_l2_clip(hidden_states):
+            return fused_l2_clip(hidden_states, self.scale, self.threshold)
+        return upstream(self, hidden_states, position_ids)
+
+    return forward
+
+
+def _log_scaled_l2_clip_forward(upstream):
+    """Full attention's ``LogScaledL2Clip``: the scaled clip on the fused kernel pair, then upstream's ``log_scale``.
+    Upstream clips at fp32 and casts to the input dtype after; the kernel's one cast at the end is that rounding."""
+
+    @functools.wraps(upstream)
+    def forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
+        if _takes_fused_l2_clip(hidden_states):
+            clipped = fused_l2_clip(hidden_states, self.scale, self.l2_clip.threshold)
+            return self.log_scale(clipped, position_ids)
+        return upstream(self, hidden_states, position_ids)
 
     return forward
 
@@ -385,8 +453,18 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         "_block_attention_residual_forward",
     )
     verify_upstream_parameters(cls("SoftcappedSwiGLU").forward, ("self", "gate", "up"), "_softcapped_swiglu_forward")
+    verify_upstream_parameters(cls("L2Clip").forward, ("self", "hidden_states"), "_l2_clip_forward")
+    verify_upstream_parameters(
+        cls("ScaledL2Clip").forward, ("self", "hidden_states", "position_ids"), "_scaled_l2_clip_forward"
+    )
+    verify_upstream_parameters(
+        cls("LogScaledL2Clip").forward, ("self", "hidden_states", "position_ids"), "_log_scaled_l2_clip_forward"
+    )
     patch_layer_forward(router, _router_forward)
     patch_layer_forward(cls("SoftcappedSwiGLU"), _softcapped_swiglu_forward(cls("SoftcappedSwiGLU").forward))
+    patch_layer_forward(cls("L2Clip"), _l2_clip_forward(cls("L2Clip").forward))
+    patch_layer_forward(cls("ScaledL2Clip"), _scaled_l2_clip_forward(cls("ScaledL2Clip").forward))
+    patch_layer_forward(cls("LogScaledL2Clip"), _log_scaled_l2_clip_forward(cls("LogScaledL2Clip").forward))
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
     patch_layer_forward(
@@ -491,11 +569,44 @@ def warm_message_gates(model: nn.Module) -> None:
                 warm_message_gate_kernels(*layout, hidden_stack, message_stack)
 
 
+def l2_clip_layouts(
+    model: nn.Module,
+) -> set[tuple[torch.device, torch.dtype, torch.dtype | None, bool, int, int]]:
+    """``(device, states dtype, scale dtype or None, whether the scale trains, heads, head dim)`` of each attention L2
+    clip of ``model``: the ``norm`` of a query, key or relative-bias projection, its states at the ``linear``'s dtype
+    (the short convolution between the keys' linear and clip returns its input's dtype)."""
+    layouts = set()
+    for module in model.modules():
+        norm, linear = getattr(module, "norm", None), getattr(module, "linear", None)
+        if linear is None:
+            continue
+        weight = linear.weight
+        if isinstance(norm, _SCALED_L2_CLIP_CLASSES):
+            heads, width = norm.scale.shape
+            layouts.add((weight.device, weight.dtype, norm.scale.dtype, norm.scale.requires_grad, heads, width))
+        elif isinstance(norm, _L2_CLIP_CLASSES):
+            layouts.add(
+                (weight.device, weight.dtype, None, False, weight.shape[0] // module.head_dim, module.head_dim)
+            )
+    return layouts
+
+
+def warm_l2_clips(model: nn.Module) -> None:
+    """Compile the L2 clip kernel pair each CUDA clip of ``model`` runs, so no step compiles one. Rank-local, no
+    collective; a no-op with the knob off."""
+    if not fused_l2_clip_enabled() or not torch.cuda.is_available():
+        return
+    for device, *layout in sorted(l2_clip_layouts(model), key=str):
+        if device.type == "cuda":
+            warm_l2_clip_kernels(device, *layout)
+
+
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once, and the load-time warm-ups of their kernels."""
     register_kernel_warmup(warm_softcapped_glu)
     register_kernel_warmup(warm_attention_residuals)
     register_kernel_warmup(warm_message_gates)
+    register_kernel_warmup(warm_l2_clips)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate

@@ -7,7 +7,7 @@ and backward. The kernels themselves run in ``tests/gpu/kernels``."""
 import pytest
 import torch
 
-from halo.kernels import block_residual, message_gate, softcapped_glu
+from halo.kernels import block_residual, l2_clip, message_gate, softcapped_glu
 from halo.model_loading import finalization
 from halo.model_loading.finalization import finalize_loaded_model
 from halo.models import kernel_warmups
@@ -68,12 +68,21 @@ def gate_warmed(monkeypatch):
     return calls
 
 
+@pytest.fixture
+def clip_warmed(monkeypatch):
+    calls = []
+    _on_cuda(monkeypatch, "l2_clip_layouts")
+    monkeypatch.setattr(inkling2_family, "warm_l2_clip_kernels", lambda *arguments: calls.append(arguments))
+    return calls
+
+
 def test_the_family_patch_registers_each_warmup_once():
     inkling2_family.apply_inkling2_patches()
     assert kernel_warmups._warmups == [
         inkling2_family.warm_softcapped_glu,
         inkling2_family.warm_attention_residuals,
         inkling2_family.warm_message_gates,
+        inkling2_family.warm_l2_clips,
     ]
 
 
@@ -117,27 +126,69 @@ def test_a_gate_projection_pinned_to_fp32_warms_at_its_own_dtype(gate_warmed, mi
     }
 
 
+def test_finalizing_warms_each_clip_at_its_states_scale_and_heads(clip_warmed, mini):
+    """Sliding layers clip queries and relative states after a scale, full-attention layers after a scale and a log
+    scale, and both clip their keys without one; each at the linear's dtype and its own heads and head dim."""
+    finalize_loaded_model(mini)
+    config = mini.config.get_text_config()
+    clips = {
+        (torch.bfloat16, scale_dtype, trains, heads, width)
+        for module in mini.modules()
+        if hasattr(module, "linear") and hasattr(module, "norm")
+        for scale_dtype, trains, heads, width in [
+            (module.norm.scale.dtype, True, *module.norm.scale.shape)
+            if hasattr(module.norm, "scale")
+            else (None, False, module.linear.weight.shape[0] // module.head_dim, module.head_dim)
+        ]
+        if "L2Clip" in type(module.norm).__name__
+    }
+    assert {(None, False, config.num_key_value_heads, config.head_dim)} <= {call[2:] for call in clip_warmed}
+    assert (torch.bfloat16, True, config.num_attention_heads, config.d_rel) in {call[2:] for call in clip_warmed}
+    assert sorted(clip_warmed, key=str) == sorted(((CUDA, *clip) for clip in clips), key=str)
+
+
+def test_a_frozen_clip_scale_warms_the_backward_without_its_gradient(clip_warmed, mini):
+    for module in mini.modules():
+        if "ScaledL2Clip" in type(module).__name__:
+            module.scale.requires_grad_(False)
+    finalize_loaded_model(mini)
+    assert {call[3] for call in clip_warmed} == {False}
+
+
 @pytest.mark.parametrize(
     "switch",
-    ["fused_softcapped_glu_enabled", "fused_block_residual_enabled", "fused_message_gate_enabled"],
-    ids=["glu", "residual", "gate"],
+    [
+        "fused_softcapped_glu_enabled",
+        "fused_block_residual_enabled",
+        "fused_message_gate_enabled",
+        "fused_l2_clip_enabled",
+    ],
+    ids=["glu", "residual", "gate", "clip"],
 )
-def test_a_knob_off_warms_nothing_of_its_kernel(glu_warmed, residual_warmed, gate_warmed, mini, monkeypatch, switch):
+def test_a_knob_off_warms_nothing_of_its_kernel(
+    glu_warmed, residual_warmed, gate_warmed, clip_warmed, mini, monkeypatch, switch
+):
     monkeypatch.setattr(inkling2_family, switch, lambda: False)
     finalize_loaded_model(mini)
     assert (glu_warmed == []) == (switch == "fused_softcapped_glu_enabled")
     assert (residual_warmed == []) == (switch == "fused_block_residual_enabled")
     assert (gate_warmed == []) == (switch == "fused_message_gate_enabled")
+    assert (clip_warmed == []) == (switch == "fused_l2_clip_enabled")
 
 
-def test_a_model_without_the_modules_warms_nothing(glu_warmed, residual_warmed, gate_warmed):
+def test_a_model_without_the_modules_warms_nothing(glu_warmed, residual_warmed, gate_warmed, clip_warmed):
     finalize_loaded_model(torch.nn.Linear(2, 2))
-    assert glu_warmed == residual_warmed == gate_warmed == []
+    assert glu_warmed == residual_warmed == gate_warmed == clip_warmed == []
 
 
 def test_modules_on_cpu_or_a_host_without_cuda_warm_nothing(mini, monkeypatch):
     calls = []
-    for name in ("warm_softcapped_glu_kernels", "warm_block_residual_kernels", "warm_message_gate_kernels"):
+    for name in (
+        "warm_softcapped_glu_kernels",
+        "warm_block_residual_kernels",
+        "warm_message_gate_kernels",
+        "warm_l2_clip_kernels",
+    ):
         monkeypatch.setattr(inkling2_family, name, lambda *arguments: calls.append(arguments))
     finalize_loaded_model(mini)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
@@ -207,6 +258,26 @@ def test_the_gate_warmup_runs_every_stack_slot_pairing_forward_and_backward(monk
             expected += [("input", hidden, message, torch.bfloat16), ("mix", forget, gain, hidden, message)]
     assert [item for item in seen if isinstance(item, tuple)] == expected
     assert seen.count("input backward") == seen.count("mix backward") == 3 * 4
+
+
+@pytest.mark.parametrize(
+    "scale_dtype, trains",
+    [(None, False), (torch.bfloat16, True), (torch.float32, False)],
+    ids=["plain", "trains", "frozen"],
+)
+def test_the_clip_warmup_runs_forward_and_backward(monkeypatch, scale_dtype, trains):
+    seen = []
+
+    def eager(states, scale, threshold):
+        seen.append((states.dtype, states.shape[1:], None if scale is None else (scale.dtype, scale.requires_grad)))
+        out = l2_clip.l2_clip_eager(states, scale, threshold)
+        out.register_hook(lambda grad: seen.append("backward"))
+        return out
+
+    monkeypatch.setattr(l2_clip, "fused_l2_clip", eager)
+    l2_clip.warm_l2_clip_kernels(torch.device("cpu"), torch.bfloat16, scale_dtype, trains, 4, 32)
+    scale = None if scale_dtype is None else (scale_dtype, trains)
+    assert seen == [(torch.bfloat16, (4, 32), scale), "backward"]
 
 
 if __name__ == "__main__":
