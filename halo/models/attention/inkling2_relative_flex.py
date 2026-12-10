@@ -212,10 +212,9 @@ def inkling2_relative_flex_attention(
         )
     outputs, normalizers = [], []
     with torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
-        # One split per input: its backward joins the row gradients in one cat, where a slice per row zero-fills a
-        # whole-batch gradient for each row and sums them. The rows are the same views a slice gives.
-        rows = zip(block_masks, query.split(1), key.split(1), value.split(1), position_bias.split(1), strict=True)
-        for block_mask, row_query, row_key, row_value, row_bias in rows:
+        # Not t[row : row + 1]: a slice's backward zero-fills a whole-batch gradient per row, split's is one cat.
+        rows = (t.split(1) for t in (query, key, value, position_bias))
+        for block_mask, row_query, row_key, row_value, row_bias in zip(block_masks, *rows, strict=True):
             out, aux = _compiled_flex(
                 row_query,
                 row_key,
