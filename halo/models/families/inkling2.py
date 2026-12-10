@@ -1,7 +1,8 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
 gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
 stop at the start of each packed document, the block and message attention residuals as plain matmuls, and on CUDA
-the attention residuals, the softcapped SwiGLU and Mini's message gate on Triton kernel pairs."""
+the attention residuals, the softcapped SwiGLU and Mini's message gate on Triton kernel pairs; the head runs at its
+vocabulary rounded up to a multiple of 8."""
 
 from __future__ import annotations
 
@@ -30,6 +31,7 @@ from halo.kernels.softcapped_glu import (
     fused_softcapped_silu_mul,
     warm_softcapped_glu_kernels,
 )
+from halo.models.aligned_head import install_aligned_head
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
@@ -491,11 +493,23 @@ def warm_message_gates(model: nn.Module) -> None:
                 warm_message_gate_kernels(*layout, hidden_stack, message_stack)
 
 
+def install_inkling2_aligned_head(model: nn.Module) -> None:
+    """Inkling 2's head is ``[unpadded_vocab_size, hidden]``, 200,058 rows; it runs at 200,064 (``install_aligned_head``).
+    At load, so no step allocates the aligned storage."""
+    if isinstance(
+        model, (inkling2_modeling.Inkling2PreTrainedModel, inkling2_loop_modeling.Inkling2LoopPreTrainedModel)
+    ):
+        head = model.get_output_embeddings()
+        if isinstance(head, nn.Linear):
+            install_aligned_head(head)
+
+
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once, and the load-time warm-ups of their kernels."""
     register_kernel_warmup(warm_softcapped_glu)
     register_kernel_warmup(warm_attention_residuals)
     register_kernel_warmup(warm_message_gates)
+    register_kernel_warmup(install_inkling2_aligned_head)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate

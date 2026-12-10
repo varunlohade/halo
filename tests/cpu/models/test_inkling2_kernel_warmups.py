@@ -74,6 +74,7 @@ def test_the_family_patch_registers_each_warmup_once():
         inkling2_family.warm_softcapped_glu,
         inkling2_family.warm_attention_residuals,
         inkling2_family.warm_message_gates,
+        inkling2_family.install_inkling2_aligned_head,
     ]
 
 
