@@ -4,8 +4,11 @@ row, upstream run on each document alone), outputs and every input and weight gr
 the kernels compute term for term are autograd's, in fp64. The Triton bodies are
 `tests/gpu/kernels/test_short_convolution.py`'s."""
 
+from unittest.mock import patch
+
 import pytest
 import torch
+import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 from transformers.models.inkling2.modeling_inkling2 import (
     Inkling2DynamicShortConvolution,
     Inkling2ShortConvolution,
@@ -184,6 +187,41 @@ def test_packed_dynamic_oracle_is_upstream_on_each_document_and_the_cpu_seam():
     module.document_positions = positions
     seam = _dynamic_fwd_bwd(Inkling2DynamicShortConvolution.forward, module, hidden, dynamic_input, grad)
     _assert_all_close(oracle, seam, 1e-6)
+
+
+@pytest.mark.parametrize("packed", [False, True], ids=["one_document", "packed"])
+def test_the_seam_hands_causal_conv1d_aligned_states(packed):
+    """causal_conv1d's CUDA kernel reads 16-byte vectors from the first state, and fp32 states reach it uncopied: a
+    view one element in reaches it aligned, through upstream's forward and the packed row's correction alike. The
+    states pass for CUDA ones with the kernel pairs off, so the seam's eager path runs here as on a GPU."""
+    inkling2_family.apply_inkling2_patches()
+    module = _static()
+    module.document_positions = _positions() if packed else None
+    seq_len = sum(DOCUMENTS)
+    generator = torch.Generator().manual_seed(0)
+    hidden = torch.randn(1, seq_len, 2 * WIDTH, generator=generator)[..., 1 : WIDTH + 1]
+    grad = torch.randn(1, seq_len, WIDTH, generator=generator)
+    assert hidden.data_ptr() % 16, "premise: the states sit off a 16-byte boundary"
+    offsets = []
+    upstream_conv = inkling2_modeling.causal_conv1d_fn
+
+    def recording(states, *args, **kwargs):
+        offsets.append(states.data_ptr() % 16)
+        return upstream_conv(states, *args, **kwargs)
+
+    module.zero_grad(set_to_none=True)
+    leaf = hidden.detach().requires_grad_(True)
+    with (
+        patch.object(inkling2_modeling, "causal_conv1d_fn", recording),
+        patch.object(inkling2_family, "fused_short_convolution_enabled", lambda: False),
+        patch.object(torch.Tensor, "is_cuda", property(lambda tensor: True)),
+    ):
+        out = Inkling2ShortConvolution.forward(module, leaf)
+    out.backward(grad)
+    assert offsets == [0]
+    seam = out.detach(), leaf.grad, module.conv1d.weight.grad
+    oracle = _static_fwd_bwd(_static_oracle, module, hidden, grad, positions=module.document_positions)
+    _assert_all_close(seam, oracle, 1e-6)
 
 
 def test_bf16_taps_run_the_oracle_on_fp32_states():

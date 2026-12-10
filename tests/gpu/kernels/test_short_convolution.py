@@ -32,7 +32,8 @@ KERNEL_SIZE = 4
 WIDTHS = ((1024, 8), (1000, 5), (5, 1))
 TOKEN_COUNTS = (0, 1, 333, 4099)
 # (state dtype, tap dtype, tolerance). fp32: the kernels sum the taps in another order than torch, a few ulp. bf16
-# states: one rounding of the output apart where an fp32 value straddles a bf16 boundary.
+# states: one rounding of the output apart where an fp32 value straddles a bf16 boundary. bf16 taps on fp32 states:
+# their bf16 gradients are held to the float64 maths instead (``_assert_close``).
 DTYPE_TOLS = (
     (torch.float32, torch.float32, 2e-5),
     (torch.bfloat16, torch.bfloat16, 1e-2),
@@ -74,13 +75,38 @@ def _fwd_bwd(fn, tensors, grad, trained):
     return (out.detach(), *(leaf.grad for leaf in leaves if leaf.requires_grad))
 
 
-def _assert_close(fused, eager, tol, label):
-    assert len(fused) == len(eager), label
-    for index, (actual, reference) in enumerate(zip(fused, eager, strict=True)):
+def _rounding_excess(value, truth, slack):
+    """How far ``value`` sits past one rounding of the float64 ``truth`` to ``value``'s dtype once ``slack`` is spent;
+    at most 0 when each element is the nearest representable value, or its neighbour within ``slack`` of a midpoint."""
+    exponent = torch.frexp(truth).exponent
+    half_ulp = torch.ldexp(torch.full_like(truth, torch.finfo(value.dtype).eps), exponent - 2)
+    return ((value.double() - truth).abs() - half_ulp.where(truth != 0, 0.0) - slack).max().item()
+
+
+def _assert_close(fused, eager, exact, tol, label, held=("fused", "eager")):
+    """Fused against eager to ``tol``. An output stored coarser than ``tol``, bf16 taps' gradients beside fp32 states,
+    rounds once from an fp32 sum, so the two sides part by an ulp wherever that sum lands near a midpoint. The ``held``
+    sides are then held to ``exact``'s ``(float64 value, slack)``: one rounding off it, after ``tol`` of its peak for
+    the fp32 sums and the slack a rounded factor of the output carries."""
+    assert len(fused) == len(eager) == len(exact), label
+    for index, (actual, reference, (truth, slack)) in enumerate(zip(fused, eager, exact, strict=True)):
         assert actual.dtype == reference.dtype and actual.shape == reference.shape, f"{label}: output {index}"
-        if reference.numel():
+        if not reference.numel():
+            continue
+        if torch.finfo(reference.dtype).eps <= tol:
             rel = max_abs_rel_err(actual, reference)
             assert rel < tol, f"{label}: output {index} rel err {rel:.2e}"
+            continue
+        assert truth.shape == reference.shape, f"{label}: output {index}"
+        sides = {"fused": actual, "eager": reference}
+        for side in held:
+            excess = _rounding_excess(sides[side], truth, slack + tol * truth.abs().max())
+            assert excess <= 0, f"{label}: output {index} ({side}) {excess:.2e} past one rounding of the float64 maths"
+
+
+def _exact(fn, tensors, grad, trained):
+    """``fn``'s output and gradients in float64, each with no slack past its own rounding."""
+    return [(t, 0.0) for t in _fwd_bwd(fn, [t.double() for t in tensors], grad.double(), trained)]
 
 
 def test_kernels_match_eager(dtype, weight_dtype, tol, width, heads, n, strided, masked, packed, weight_grad):
@@ -94,14 +120,23 @@ def test_kernels_match_eager(dtype, weight_dtype, tol, width, heads, n, strided,
     positions = _positions(n) if packed else None
     label = f"{dtype}/{weight_dtype} W{width} N{n}"
     trained = (True, weight_grad)
+
+    def static_eager(h, w):
+        return short_convolution_eager(h, w, conv_mask, positions)
+
     _assert_close(
         _fwd_bwd(lambda h, w: fused_short_convolution(h, w, conv_mask, positions), (hidden, weight), grad, trained),
-        _fwd_bwd(lambda h, w: short_convolution_eager(h, w, conv_mask, positions), (hidden, weight), grad, trained),
+        _fwd_bwd(static_eager, (hidden, weight), grad, trained),
+        _exact(static_eager, (hidden, weight), grad, trained),
         tol,
         f"static {label}",
     )
     trained = (True, True, weight_grad)
     tensors = (hidden, dynamic, static)
+
+    def dynamic_eager(h, d, s):
+        return dynamic_short_convolution_eager(h, d, s, heads, conv_mask, positions)
+
     _assert_close(
         _fwd_bwd(
             lambda h, d, s: fused_dynamic_short_convolution(h, d, s, heads, conv_mask, positions),
@@ -109,12 +144,8 @@ def test_kernels_match_eager(dtype, weight_dtype, tol, width, heads, n, strided,
             grad,
             trained,
         ),
-        _fwd_bwd(
-            lambda h, d, s: dynamic_short_convolution_eager(h, d, s, heads, conv_mask, positions),
-            tensors,
-            grad,
-            trained,
-        ),
+        _fwd_bwd(dynamic_eager, tensors, grad, trained),
+        _exact(dynamic_eager, tensors, grad, trained),
         tol,
         f"dynamic {label}",
     )
@@ -122,7 +153,8 @@ def test_kernels_match_eager(dtype, weight_dtype, tol, width, heads, n, strided,
 
 def test_a_wrong_gradient_fails():
     """The check above can tell: the input gradient without the per-token taps' term, and the static taps' gradient
-    of a row whose taps cross its document starts, each miss by far more than the tolerance."""
+    of a row whose taps cross its document starts, each miss by far more than the tolerance; with bf16 taps on fp32
+    states, the latter lands past one rounding of the float64 maths."""
     hidden, dynamic, _, weight, static, grad = _states(1, 333, 1024, 8, torch.float32, torch.float32, 1, True)
     fused = _fwd_bwd(
         lambda h, d, s: fused_dynamic_short_convolution(h, d, s, 8), (hidden, dynamic, static), grad, (True,) * 3
@@ -135,6 +167,19 @@ def test_a_wrong_gradient_fails():
     packed = _fwd_bwd(lambda h, w: fused_short_convolution(h, w, None, positions), (hidden, weight), grad, (True,) * 2)
     crossing = _fwd_bwd(lambda h, w: short_convolution_eager(h, w), (hidden, weight), grad, (True,) * 2)
     assert max_abs_rel_err(packed[2], crossing[2]) > 1e-3
+    bf16_taps = weight.to(torch.bfloat16)
+    packed = _fwd_bwd(
+        lambda h, w: fused_short_convolution(h, w, None, positions), (hidden, bf16_taps), grad, (True,) * 2
+    )
+    for fn, wrong in (
+        (lambda h, w: short_convolution_eager(h, w, None, positions), False),
+        (lambda h, w: short_convolution_eager(h, w), True),
+    ):
+        truth = _exact(fn, (hidden, bf16_taps), grad, (True,) * 2)[2][0]
+        excess = _rounding_excess(packed[2], truth, 2e-5 * truth.abs().max())
+        assert (excess > 0) == wrong, (
+            f"bf16 taps' gradient against the {'crossing' if wrong else 'packed'} maths: {excess:.2e}"
+        )
 
 
 def test_runs_are_bit_identical():
@@ -189,6 +234,38 @@ def _module_fwd_bwd(module, hidden, dynamic_input, grad, conv_mask, positions):
     return out.detach(), *grads, *(p.grad for p in module.parameters() if p.requires_grad)
 
 
+def _module_exact(module, hidden, dynamic_input, grad, conv_mask, positions):
+    """``_module_fwd_bwd``'s outputs as ``_assert_close``'s float64 pairs, through the eager oracles the CPU tests
+    prove are the upstream modules. The dynamic input's and the projection's gradients are GEMMs over the per-token
+    taps' gradient, which each side rounds to its dtype first: their slack is half an ulp of every term."""
+    grad = grad.double()
+    states = hidden.detach().double().requires_grad_(True)
+    if isinstance(module, Inkling2ShortConvolution):
+        weight = module.conv1d.weight
+        taps = weight.detach().double().requires_grad_(weight.requires_grad)
+        out = short_convolution_eager(states, taps, conv_mask, positions)
+        out.backward(grad)
+        return [(t, 0.0) for t in (out.detach(), states.grad, taps.grad) if t is not None]
+    with torch.no_grad():
+        projected = module.weight_proj(dynamic_input)
+    dynamic = projected.double().requires_grad_(True)
+    static = module.static_weight.detach().double().requires_grad_(module.static_weight.requires_grad)
+    out = dynamic_short_convolution_eager(states, dynamic, static, module.num_heads, conv_mask, positions)
+    out.backward(grad)
+    tap_grads = dynamic.grad.flatten(0, 1)
+    inputs = dynamic_input.detach().double().flatten(0, 1)
+    proj = module.weight_proj.weight.detach().double()
+    unit = torch.finfo(projected.dtype).eps / 2
+    exact = [(out.detach(), 0.0), (states.grad, 0.0)]
+    exact.append(
+        ((tap_grads @ proj).view_as(dynamic_input), unit * (tap_grads.abs() @ proj.abs()).view_as(dynamic_input))
+    )
+    if static.grad is not None:
+        exact.append((static.grad, 0.0))
+    exact.append((tap_grads.T @ inputs, unit * (tap_grads.abs().T @ inputs.abs())))
+    return exact
+
+
 # (state dtype, tap dtype, tolerance): the last is Mini's K/V and sublayer convolutions, fp32 taps on bf16 states.
 MODULE_DTYPES = (
     (torch.bfloat16, torch.bfloat16, 1e-2),
@@ -235,7 +312,11 @@ def test_patched_convolutions_take_the_kernels_and_match_upstream():
                     assert calls["n"] == 1, f"{label}: the patched module did not take its kernel pair on CUDA"
                     with patch.object(inkling2_family, "fused_short_convolution_enabled", lambda: False):
                         eager = _module_fwd_bwd(module, hidden, dynamic_input, grad, conv_mask, positions)
-                    _assert_close(fused, eager, tol, label)
+                    exact = _module_exact(module, hidden, dynamic_input, grad, conv_mask, positions)
+                    # On a packed row the eager seam rounds each crossing tap's correction to the taps' dtype on its
+                    # own, more than one rounding, so there only the kernel pair is held to the float64 maths.
+                    held = ("fused",) if packed else ("fused", "eager")
+                    _assert_close(fused, eager, exact, tol, label, held=held)
                     with _kernel_calls() as calls, torch.autocast("cuda", dtype=torch.bfloat16):
                         _module_fwd_bwd(module, hidden, dynamic_input, grad, conv_mask, positions)
                     assert calls["n"] == 0, f"{label}: autocast took the kernel pair"
@@ -273,6 +354,10 @@ def test_seq_idx_is_refused():
 @gpu_test_main(exact_world_size=1, prefix="short_convolution", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
+    # The refusals launch neither kernel pair and run first: a CUDA fault in a later check poisons the context for every
+    # check after it, so it cannot hide them.
+    record_check(checks, "a_differentiable_mask_is_refused", test_a_differentiable_mask_is_refused)
+    record_check(checks, "seq_idx_is_refused", test_seq_idx_is_refused)
     for dtype, weight_dtype, tol in DTYPE_TOLS:
         for width, heads in WIDTHS:
             for n in TOKEN_COUNTS:
@@ -300,8 +385,6 @@ def run(ctx) -> dict:
         "patched_convolutions_take_the_kernels_and_match_upstream",
         test_patched_convolutions_take_the_kernels_and_match_upstream,
     )
-    record_check(checks, "a_differentiable_mask_is_refused", test_a_differentiable_mask_is_refused)
-    record_check(checks, "seq_idx_is_refused", test_seq_idx_is_refused)
     return {"checks": checks}
 
 

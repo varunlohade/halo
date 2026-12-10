@@ -324,6 +324,10 @@ def _short_convolution_forward(upstream):
                 raise ValueError("the fused short convolution takes no bias; upstream builds its conv1d without one")
             positions = self.document_positions if taps else None
             return fused_short_convolution(hidden_states, self.conv1d.weight, conv_mask, positions)
+        if hidden_states.is_cuda and hidden_states.data_ptr() % 16:
+            # causal_conv1d's channel-last kernel reads 16-byte vectors from the first state; fp32 states reach it
+            # uncopied, so a view off that alignment faults with a misaligned address.
+            hidden_states = hidden_states.clone(memory_format=torch.contiguous_format)
         if not taps:
             return upstream(
                 self,
