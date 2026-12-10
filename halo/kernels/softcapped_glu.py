@@ -11,6 +11,7 @@ import triton.language as tl
 from triton.language.extra.libdevice import tanh
 
 from halo.env import env_flag
+from halo.kernels.elementwise_rows import as_rows, resolve_row_launch
 
 _FUSED_SOFTCAPPED_GLU_ENABLED = env_flag("HALO_FUSED_SOFTCAPPED_GLU", True)
 
@@ -28,11 +29,6 @@ def softcapped_silu_mul_eager(
     capped_gate = torch.tanh(gate / gate_softcap) * gate_softcap
     capped_up = torch.tanh(up / up_softcap) * up_softcap
     return (capped_gate * torch.sigmoid(gate) * capped_up).to(input_dtype)
-
-
-def _launch(n_rows: int, width: int) -> tuple[tuple[int, int], dict]:
-    block_m, rows = (1024, 4) if width <= 1024 else (512, 8)
-    return (triton.cdiv(n_rows, rows), triton.cdiv(width, block_m)), {"BLOCK_M": block_m, "ROWS": rows}
 
 
 @triton.jit
@@ -106,24 +102,15 @@ def _bwd_kernel(
         tl.store(dup_ptr + row * width + cols, dup.to(dup_ptr.dtype.element_ty), mask=mask)
 
 
-def _rows(t: torch.Tensor) -> torch.Tensor:
-    """A ``[..., W]`` tensor as ``[R, W]`` rows with unit column stride; a ``chunk`` half keeps its row stride."""
-    if t.stride(-1) != 1:
-        t = t.contiguous()
-    if t.dim() != 2:
-        t = t.reshape(-1, t.shape[-1])
-    return t
-
-
 class _FusedSoftcappedGLU(torch.autograd.Function):
     @staticmethod
     def forward(ctx, gate: torch.Tensor, up: torch.Tensor, gate_softcap: float, up_softcap: float) -> torch.Tensor:
         shape = gate.shape
-        gate2d, up2d = _rows(gate), _rows(up)
+        gate2d, up2d = as_rows(gate), as_rows(up)
         n_rows, width = gate2d.shape
         out = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype)
         if n_rows:
-            grid, tile = _launch(n_rows, width)
+            grid, tile = resolve_row_launch(n_rows, width)
             _fwd_kernel[grid](
                 gate2d, up2d, out, n_rows, width, gate2d.stride(0), up2d.stride(0), gate_softcap, up_softcap, **tile
             )
@@ -139,7 +126,7 @@ class _FusedSoftcappedGLU(torch.autograd.Function):
         dgate = torch.empty((n_rows, width), device=gate2d.device, dtype=gate2d.dtype)
         dup = torch.empty_like(dgate)
         if n_rows:
-            grid, tile = _launch(n_rows, width)
+            grid, tile = resolve_row_launch(n_rows, width)
             _bwd_kernel[grid](
                 gate2d,
                 up2d,

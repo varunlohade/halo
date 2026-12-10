@@ -115,15 +115,6 @@ def test_patched_gate_takes_the_kernels_and_matches_eager():
     """Under the run's bf16 projections, under the fp32 pin on the two gate projections, and all fp32."""
     inkling2_family.apply_inkling2_patches()
     hidden, messages, _, _, _, grad_out = _states(333, 2304, torch.float32, seed=4)
-    calls = {"n": 0}
-    applies = {cls: cls.apply for cls in (_FusedGateInput, _FusedGateMix)}
-
-    def counting(cls):
-        def apply(*args):
-            calls["n"] += 1
-            return applies[cls](*args)
-
-        return apply
 
     def fwd_bwd(gate):
         """The output and the gradients of the states and of the three projection weights, so a projection the fused
@@ -145,13 +136,13 @@ def test_patched_gate_takes_the_kernels_and_matches_eager():
         gate.down_proj.to(down_dtype)
         gate.forget_gate_proj.to(gate_dtype)
         gate.message_gate_proj.to(gate_dtype)
-        calls["n"] = 0
         with (
-            patch.object(_FusedGateInput, "apply", counting(_FusedGateInput)),
-            patch.object(_FusedGateMix, "apply", counting(_FusedGateMix)),
+            patch.object(_FusedGateInput, "apply", wraps=_FusedGateInput.apply) as gate_input,
+            patch.object(_FusedGateMix, "apply", wraps=_FusedGateMix.apply) as gate_mix,
         ):
             fused = fwd_bwd(gate)
-        assert calls["n"] == 2, "the patched gate did not take both kernel pairs on CUDA"
+        gate_input.assert_called_once()
+        gate_mix.assert_called_once()
         with patch.object(inkling2_family, "fused_message_gate_enabled", lambda: False):
             eager = fwd_bwd(gate)
         assert not torch.equal(eager[0], hidden), "premise: the gates move the hidden states"

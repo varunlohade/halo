@@ -8,12 +8,7 @@ import torch
 from transformers.models.inkling2_loop.configuration_inkling2_loop import Inkling2LoopTextConfig
 from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopMessageGate
 
-from halo.kernels.message_gate import (
-    gate_input_closed_form,
-    gate_input_eager,
-    gate_mix_closed_form,
-    gate_mix_eager,
-)
+from halo.kernels.message_gate import gate_input_eager, gate_mix_eager
 from halo.models.families import inkling2 as inkling2_family
 from tests.common.numerics import max_abs_rel_err
 
@@ -21,6 +16,30 @@ EPS = 1e-6
 WIDTH = 48
 # fp64 on both sides: ~100x their measured worst disagreement (1e-15), and far below a gradient missing a term (~0.1).
 FP64_REL_TOL = 1e-13
+
+
+def _gate_input_closed_form(
+    hidden: torch.Tensor, message: torch.Tensor, eps: float, grad_out: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The input pair's gradient in torch, term for term: ``(d_hidden, d_message)``.
+
+    With ``r = rsqrt(mean(x^2) + eps)`` and ``n = x * r``, ``dx = r * dn - x * r^3 * (x . dn) / H``."""
+    width = hidden.shape[-1]
+    grads = []
+    for x, dn in zip((hidden, message), grad_out.split(width, dim=-1), strict=True):
+        rstd = torch.rsqrt(x.square().mean(-1, keepdim=True) + eps)
+        grads.append(rstd * dn - x * rstd**3 * (x * dn).sum(-1, keepdim=True) / width)
+    return grads[0], grads[1]
+
+
+def _gate_mix_closed_form(
+    forget: torch.Tensor, gain: torch.Tensor, hidden: torch.Tensor, message: torch.Tensor, grad_out: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The mix pair's gradient in torch, term for term: ``(d_forget, d_gain, d_hidden, d_message)``."""
+    tanh_forget, tanh_gain = torch.tanh(forget), torch.tanh(gain)
+    d_forget = -grad_out * hidden * (1 - tanh_forget * tanh_forget)
+    d_gain = grad_out * message * (1 - tanh_gain * tanh_gain)
+    return d_forget, d_gain, grad_out * (1 - tanh_forget), grad_out * tanh_gain
 
 
 def _states(dtype: torch.dtype, seed: int = 0) -> tuple[torch.Tensor, ...]:
@@ -65,9 +84,8 @@ def test_input_closed_form_gradient_is_autograds():
     leaves = [t.clone().requires_grad_(True) for t in (hidden, message)]
     normed = [x * torch.rsqrt(x.square().mean(-1, keepdim=True) + EPS) for x in leaves]
     torch.cat(normed, dim=-1).backward(grad_in)
-    closed = gate_input_closed_form(hidden, message, EPS, grad_in)
+    closed = _gate_input_closed_form(hidden, message, EPS, grad_in)
     for actual, leaf in zip(closed, leaves, strict=True):
-        assert max_abs_rel_err(actual.float(), leaf.grad.float()) < 1e-6
         assert ((actual - leaf.grad).abs().max() / leaf.grad.abs().max()).item() < FP64_REL_TOL
     # The check sees the norm's projection term: the scale alone misses by far more than the tolerance.
     rstd = torch.rsqrt(hidden.square().mean(-1, keepdim=True) + EPS)
@@ -79,7 +97,7 @@ def test_mix_closed_form_gradient_is_autograds():
     hidden, message, forget, gain, _, grad_out = _states(torch.float64)
     leaves = [t.clone().requires_grad_(True) for t in (forget, gain, hidden, message)]
     ((1 - torch.tanh(leaves[0])) * leaves[2] + torch.tanh(leaves[1]) * leaves[3]).backward(grad_out)
-    closed = gate_mix_closed_form(forget, gain, hidden, message, grad_out)
+    closed = _gate_mix_closed_form(forget, gain, hidden, message, grad_out)
     for actual, leaf in zip(closed, leaves, strict=True):
         assert ((actual - leaf.grad).abs().max() / leaf.grad.abs().max()).item() < FP64_REL_TOL
     # The forget gate enters as ``1 - tanh``: a gradient with the gain's sign is twice its size away.
@@ -90,7 +108,7 @@ def test_mix_oracle_gradient_is_the_closed_form():
     hidden, message, forget, gain, _, grad_out = _states(torch.float32)
     leaves = [t.clone().requires_grad_(True) for t in (forget, gain, hidden, message)]
     gate_mix_eager(*leaves).backward(grad_out)
-    closed = gate_mix_closed_form(forget, gain, hidden, message, grad_out)
+    closed = _gate_mix_closed_form(forget, gain, hidden, message, grad_out)
     for actual, leaf in zip(closed, leaves, strict=True):
         assert max_abs_rel_err(actual, leaf.grad) < 1e-5
 

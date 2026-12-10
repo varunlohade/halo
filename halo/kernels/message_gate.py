@@ -11,11 +11,11 @@ import triton.language as tl
 from triton.language.extra.libdevice import tanh
 
 from halo.env import env_flag
+from halo.kernels.elementwise_rows import as_rows, resolve_row_launch
 
 _FUSED_MESSAGE_GATE_ENABLED = env_flag("HALO_FUSED_MESSAGE_GATE", True)
 # Columns one program holds per pass, a power of two as ``tl.arange`` takes; the width is a runtime argument.
 _CHUNK = 1024
-_WARPS = 4
 
 
 def fused_message_gate_enabled() -> bool:
@@ -35,31 +35,6 @@ def gate_mix_eager(
 ) -> torch.Tensor:
     """Upstream's maths: the fp32 mix of ``hidden`` and ``message`` under the tanh of the two gate logits."""
     return (1 - torch.tanh(forget.float())) * hidden + torch.tanh(gain.float()) * message
-
-
-def gate_input_closed_form(
-    hidden: torch.Tensor, message: torch.Tensor, eps: float, grad_out: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """The input pair's gradient in torch, term for term, for the CPU tests: ``(d_hidden, d_message)``.
-
-    With ``r = rsqrt(mean(x^2) + eps)`` and ``n = x * r``, ``dx = r * dn - x * r^3 * (x . dn) / H``."""
-    width = hidden.shape[-1]
-    grads = []
-    for x, dn in zip((hidden, message), grad_out.split(width, dim=-1), strict=True):
-        rstd = torch.rsqrt(x.square().mean(-1, keepdim=True) + eps)
-        grads.append(rstd * dn - x * rstd**3 * (x * dn).sum(-1, keepdim=True) / width)
-    return grads[0], grads[1]
-
-
-def gate_mix_closed_form(
-    forget: torch.Tensor, gain: torch.Tensor, hidden: torch.Tensor, message: torch.Tensor, grad_out: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """The mix pair's gradient in torch, term for term, for the CPU tests: ``(d_forget, d_gain, d_hidden,
-    d_message)``."""
-    tanh_forget, tanh_gain = torch.tanh(forget), torch.tanh(gain)
-    d_forget = -grad_out * hidden * (1 - tanh_forget * tanh_forget)
-    d_gain = grad_out * message * (1 - tanh_gain * tanh_gain)
-    return d_forget, d_gain, grad_out * (1 - tanh_forget), grad_out * tanh_gain
 
 
 @triton.jit
@@ -220,23 +195,10 @@ def _mix_bwd_kernel(
         tl.store(dmessage_ptr + out_cols, dmessage.to(dmessage_ptr.dtype.element_ty), mask=mask)
 
 
-def _mix_launch(n_rows: int, width: int) -> tuple[tuple[int, int], dict]:
-    block_m, rows = (1024, 4) if width <= 1024 else (512, 8)
-    return (triton.cdiv(n_rows, rows), triton.cdiv(width, block_m)), {"BLOCK_M": block_m, "ROWS": rows}
-
-
-def _rows(t: torch.Tensor) -> torch.Tensor:
-    """A ``[..., W]`` tensor as ``[R, W]`` rows with unit column stride; one message of the ``[..., 4, W]`` stack
-    keeps its row stride."""
-    if t.stride(-1) != 1:
-        t = t.contiguous()
-    return t.reshape(-1, t.shape[-1])
-
-
 class _FusedGateInput(torch.autograd.Function):
     @staticmethod
     def forward(ctx, hidden: torch.Tensor, message: torch.Tensor, eps: float, dtype: torch.dtype) -> torch.Tensor:
-        hidden2d, message2d = _rows(hidden), _rows(message)
+        hidden2d, message2d = as_rows(hidden), as_rows(message)
         n_rows, width = hidden2d.shape
         out = torch.empty((n_rows, 2 * width), device=hidden.device, dtype=dtype)
         if n_rows:
@@ -249,11 +211,10 @@ class _FusedGateInput(torch.autograd.Function):
                 hidden2d.stride(0),
                 message2d.stride(0),
                 CHUNK=_CHUNK,
-                num_warps=_WARPS,
             )
         ctx.save_for_backward(hidden2d, message2d)
         ctx.eps = eps
-        ctx.shapes = (hidden.shape, message.shape)
+        ctx.shape = hidden.shape
         return out.view(*hidden.shape[:-1], 2 * width)
 
     @staticmethod
@@ -274,9 +235,8 @@ class _FusedGateInput(torch.autograd.Function):
                 hidden2d.stride(0),
                 message2d.stride(0),
                 CHUNK=_CHUNK,
-                num_warps=_WARPS,
             )
-        return dhidden.view(ctx.shapes[0]), dmessage.view(ctx.shapes[1]), None, None
+        return dhidden.view(ctx.shape), dmessage.view(ctx.shape), None, None
 
 
 class _FusedGateMix(torch.autograd.Function):
@@ -284,11 +244,11 @@ class _FusedGateMix(torch.autograd.Function):
     def forward(
         ctx, forget: torch.Tensor, gain: torch.Tensor, hidden: torch.Tensor, message: torch.Tensor
     ) -> torch.Tensor:
-        rows = [_rows(t) for t in (forget, gain, hidden, message)]
+        rows = [as_rows(t) for t in (forget, gain, hidden, message)]
         n_rows, width = rows[2].shape
         out = torch.empty((n_rows, width), device=hidden.device, dtype=torch.float32)
         if n_rows:
-            grid, tile = _mix_launch(n_rows, width)
+            grid, tile = resolve_row_launch(n_rows, width)
             _mix_fwd_kernel[grid](*rows, out, n_rows, width, *(t.stride(0) for t in rows), **tile)
         ctx.save_for_backward(*rows)
         ctx.shape = hidden.shape
@@ -300,7 +260,7 @@ class _FusedGateMix(torch.autograd.Function):
         n_rows, width = rows[2].shape
         grads = [torch.empty((n_rows, width), device=t.device, dtype=t.dtype) for t in rows]
         if n_rows:
-            grid, tile = _mix_launch(n_rows, width)
+            grid, tile = resolve_row_launch(n_rows, width)
             _mix_bwd_kernel[grid](
                 *rows,
                 grad_out.reshape(n_rows, width).contiguous(),
