@@ -1,7 +1,7 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
 gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
 stop at the start of each packed document, the block and message attention residuals as plain matmuls, and on CUDA
-the attention residuals and the softcapped SwiGLU on Triton kernel pairs."""
+the attention residuals, the softcapped SwiGLU and Mini's message gate on Triton kernel pairs."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from halo.kernels.block_residual import (
     fused_block_residual_enabled,
     warm_block_residual_kernels,
 )
+from halo.kernels.message_gate import fused_gate_input, fused_gate_mix, fused_message_gate_enabled
 from halo.kernels.softcapped_glu import (
     fused_softcapped_glu_enabled,
     fused_softcapped_silu_mul,
@@ -38,6 +39,7 @@ UPSTREAM_GET_RELATIVE_DISTANCE = inkling2_modeling.get_relative_distance
 UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD = inkling2_modeling.Inkling2BlockAttentionResidual.forward
 UPSTREAM_LOOP_GET_RELATIVE_DISTANCE = inkling2_loop_modeling.get_relative_distance
 UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual.forward
+UPSTREAM_MESSAGE_GATE_FORWARD = inkling2_loop_modeling.Inkling2LoopMessageGate.forward
 UPSTREAM_SOFTCAPPED_SWIGLU_FORWARD = inkling2_modeling.Inkling2SoftcappedSwiGLU.forward
 
 _SOFTCAPPED_SWIGLU_CLASSES = (
@@ -116,8 +118,21 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
 
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
     """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
-    inputs against the weights it pins to fp32, which the run dtype casts."""
+    inputs against the weights it pins to fp32, which the run dtype casts. On CUDA one kernel pair builds the down
+    projection's input and one mixes; projections that share the down projection's dtype read its output as it is, the
+    fp32 round trip between them changing no value."""
     hidden_states, message = hidden_states.float(), message.float()
+    if hidden_states.is_cuda and fused_message_gate_enabled():
+        gate_hidden_states = self.down_proj(
+            fused_gate_input(hidden_states, message, _unweighted_norm_epsilon(self.norm), self.down_proj.weight.dtype)
+        )
+        projections = (self.forget_gate_proj, self.message_gate_proj)
+        if any(projection.weight.dtype != gate_hidden_states.dtype for projection in projections):
+            gate_hidden_states = gate_hidden_states.float()
+        forget_gate, message_gate = (
+            projection(gate_hidden_states.to(projection.weight.dtype)) for projection in projections
+        )
+        return fused_gate_mix(forget_gate, message_gate, hidden_states, message)
     gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1)
     gate_hidden_states = self.down_proj(gate_hidden_states.to(self.down_proj.weight.dtype)).float()
     forget_gate = torch.tanh(_gate_projection(self.forget_gate_proj, gate_hidden_states))
