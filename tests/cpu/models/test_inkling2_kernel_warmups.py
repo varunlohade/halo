@@ -14,6 +14,7 @@ from halo.kernels import block_residual, l2_clip, message_gate, output_gate, sho
 from halo.model_loading import finalization
 from halo.model_loading.finalization import finalize_loaded_model
 from halo.models import kernel_warmups
+from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.families import inkling2 as inkling2_family
 from tests.common.inkling2 import TINY_INKLING2_TEXT
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
@@ -108,6 +109,15 @@ def convolution_warmed(monkeypatch):
     return calls
 
 
+@pytest.fixture
+def sink_warmed(monkeypatch, mini):
+    calls = []
+    mini.config._attn_implementation = INKLING2_RELATIVE_FLEX
+    _on_cuda(monkeypatch, "attention_sink_layouts")
+    monkeypatch.setattr(inkling2_family, "warm_attention_sink_kernels", lambda *arguments: calls.append(arguments))
+    return calls
+
+
 def test_the_family_patch_registers_each_warmup_once():
     inkling2_family.apply_inkling2_patches()
     assert kernel_warmups._warmups == [
@@ -117,6 +127,7 @@ def test_the_family_patch_registers_each_warmup_once():
         inkling2_family.warm_l2_clips,
         inkling2_family.warm_output_gates,
         inkling2_family.warm_short_convolutions,
+        inkling2_family.warm_attention_sinks,
     ]
 
 
@@ -315,6 +326,26 @@ def test_an_fp32_model_warms_its_convolutions_at_one_state_dtype(convolution_war
     assert {call[0] for call in convolution_warmed} == {"static", "dynamic"}
 
 
+def test_finalizing_warms_each_attention_sink_at_its_heads_and_dtypes(sink_warmed, mini):
+    # Sliding and full layers share the tiny config's heads; one layer's sinks stay fp32.
+    next(module for module in mini.modules() if hasattr(module, "sink_proj")).sink_proj.float()
+    finalize_loaded_model(mini)
+    heads = (mini.config.num_attention_heads, mini.config.head_dim)
+    assert sink_warmed == [
+        (CUDA, torch.bfloat16, torch.bfloat16, *heads),
+        (CUDA, torch.bfloat16, torch.float32, *heads),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("dtype", "attn_implementation"), [(torch.float32, INKLING2_RELATIVE_FLEX), (torch.bfloat16, "eager")]
+)
+def test_a_model_whose_attention_never_takes_the_fused_sink_warms_none(sink_warmed, mini, dtype, attn_implementation):
+    mini.config._attn_implementation = attn_implementation
+    finalize_loaded_model(mini.to(dtype))
+    assert sink_warmed == []
+
+
 @pytest.mark.parametrize(
     "switch",
     [
@@ -324,8 +355,9 @@ def test_an_fp32_model_warms_its_convolutions_at_one_state_dtype(convolution_war
         "fused_l2_clip_enabled",
         "fused_output_gate_enabled",
         "fused_short_convolution_enabled",
+        "fused_attention_sink_enabled",
     ],
-    ids=["glu", "residual", "gate", "clip", "output_gate", "convolution"],
+    ids=["glu", "residual", "gate", "clip", "output_gate", "convolution", "sink"],
 )
 def test_a_knob_off_warms_nothing_of_its_kernel(
     glu_warmed,
@@ -334,6 +366,7 @@ def test_a_knob_off_warms_nothing_of_its_kernel(
     clip_warmed,
     output_gate_warmed,
     convolution_warmed,
+    sink_warmed,
     mini,
     monkeypatch,
     switch,
@@ -346,13 +379,22 @@ def test_a_knob_off_warms_nothing_of_its_kernel(
     assert (clip_warmed == []) == (switch == "fused_l2_clip_enabled")
     assert (output_gate_warmed == []) == (switch == "fused_output_gate_enabled")
     assert (convolution_warmed == []) == (switch == "fused_short_convolution_enabled")
+    assert (sink_warmed == []) == (switch == "fused_attention_sink_enabled")
 
 
 def test_a_model_without_the_modules_warms_nothing(
-    glu_warmed, residual_warmed, gate_warmed, clip_warmed, output_gate_warmed, convolution_warmed
+    glu_warmed, residual_warmed, gate_warmed, clip_warmed, output_gate_warmed, convolution_warmed, sink_warmed
 ):
     finalize_loaded_model(torch.nn.Linear(2, 2))
-    for warmed in (glu_warmed, residual_warmed, gate_warmed, clip_warmed, output_gate_warmed, convolution_warmed):
+    for warmed in (
+        glu_warmed,
+        residual_warmed,
+        gate_warmed,
+        clip_warmed,
+        output_gate_warmed,
+        convolution_warmed,
+        sink_warmed,
+    ):
         assert warmed == []
 
 
@@ -366,6 +408,7 @@ def test_modules_on_cpu_or_a_host_without_cuda_warm_nothing(mini, monkeypatch):
         "warm_output_gate_kernels",
         "warm_short_convolution_kernels",
         "warm_dynamic_short_convolution_kernels",
+        "warm_attention_sink_kernels",
     ):
         monkeypatch.setattr(inkling2_family, name, lambda *arguments: calls.append(arguments))
     finalize_loaded_model(mini)
