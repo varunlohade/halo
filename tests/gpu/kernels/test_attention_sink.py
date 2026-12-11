@@ -2,25 +2,28 @@
 """Inkling 2's fused attention sink kernels are the fp64 truth to within one rounding at each output's dtype, forward
 and backward, on contiguous states, on the rows cut from a padded batch and on the transposed sinks a layer hands over,
 with queries no key reaches (``lse`` -inf); a wrong gradient fails that check; repeat runs are bit-identical;
-``inkling2_relative_flex`` takes the pair once each way, matches its eager tail and compiles nothing after the
-load-time warm-up."""
+``inkling2_relative_flex`` takes the pair once each way and matches its eager tail, and neither it nor a LoRA step over
+frozen base weights compiles anything after the load-time warm-up."""
 
+import re
 from unittest.mock import patch
 
 import torch
+from peft import LoraConfig, get_peft_model
 
 from halo.kernels import attention_sink
-from halo.kernels.attention_sink import (
-    attention_sink_closed_form,
-    fused_attention_sink,
-    warm_attention_sink_kernels,
-)
+from halo.kernels.attention_sink import attention_sink_closed_form, fused_attention_sink
 from halo.models.attention import inkling2_relative_flex
+from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, register_inkling2_relative_flex
+from halo.models.families import inkling2 as inkling2_family
+from halo.models.introspection.loops import layer_passes
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import max_abs_rel_err
+from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
-# Inkling 2's 24 heads of 128; an odd width that masks a partial tile.
-SHAPES = ((24, 128), (3, 5))
+HEADS, KV_HEADS, HEAD_DIM = 24, 8, 128
+# The attention's own shape; an odd width that masks a partial tile.
+SHAPES = ((HEADS, HEAD_DIM), (3, 5))
 BATCH_TOKENS = ((1, 0), (1, 1), (1, 333), (1, 8192), (3, 333))
 LAYOUTS = ("contiguous", "layer")
 # One rounding to each dtype, relative to the value.
@@ -92,18 +95,34 @@ def test_kernels_match_fp64(batch, tokens, heads, width, layout, sinks_dtype):
 
 
 def test_a_wrong_gradient_fails():
-    """The check above can tell: each gradient with one term of its formula wrong misses its one rounding."""
+    """The check above can tell: each output with one term of its formula wrong, or the share rounded to bf16
+    before its product, misses its one rounding."""
     states = _states(1, 333, 24, 128, "layer", torch.bfloat16, seed=1)
     attended, lse, sinks, grad = states
     good = _fwd_bwd(*states)
     _assert_one_rounding_from(good, states, "premise")
     share = torch.sigmoid(lse - sinks.squeeze(-1).float())
+    rounded = share.bfloat16().float()
     no_slope = (grad.transpose(1, 2).float() * attended.float()).sum(-1)
     wrong = {
         "the incoming gradient unscaled": (good[0], grad.transpose(1, 2), *good[2:]),
         "the normalizer's gradient without the sigmoid's slope": (*good[:2], no_slope, good[3]),
         "the normalizer's gradient missing (1 - share)": (*good[:2], no_slope * share, good[3]),
         "the sinks' gradient unnegated": (*good[:3], -good[3]),
+        "the output by a share rounded to bf16": (
+            (attended.float() * rounded.unsqueeze(-1)).bfloat16().transpose(1, 2),
+            *good[1:],
+        ),
+        "the incoming gradient by a share rounded to bf16": (
+            good[0],
+            (grad.transpose(1, 2).float() * rounded.unsqueeze(-1)).bfloat16(),
+            *good[2:],
+        ),
+        "the normalizer's gradient from a share rounded to bf16": (
+            *good[:2],
+            no_slope * (1 - rounded) * rounded,
+            good[3],
+        ),
         "the output without its transpose": (
             good[0].transpose(1, 2).reshape(good[0].shape),
             *good[1:],
@@ -124,15 +143,15 @@ def test_runs_are_bit_identical():
 
 
 def _attention_outputs_and_gradients(batch, tokens, frozen):
-    """One bf16 ``inkling2_relative_flex`` call at 24 query and 8 KV heads of 128 on a layer's layouts, the last row's
+    """One bf16 ``inkling2_relative_flex`` call at the model's heads on a layer's layouts, the last row's
     first seven tokens padding."""
     generator = torch.Generator(device="cuda").manual_seed(tokens)
     shapes = {
-        "query": (batch, tokens, 24, 128),
-        "key": (batch, tokens, 8, 128),
-        "value": (batch, tokens, 8, 128),
-        "bias": (batch, 24, tokens, 64),
-        "sinks": (batch, tokens, 24),
+        "query": (batch, tokens, HEADS, HEAD_DIM),
+        "key": (batch, tokens, KV_HEADS, HEAD_DIM),
+        "value": (batch, tokens, KV_HEADS, HEAD_DIM),
+        "bias": (batch, HEADS, tokens, 64),
+        "sinks": (batch, tokens, HEADS),
     }
     leaves = {
         name: torch.randn(shape, generator=generator, device="cuda").bfloat16().requires_grad_(name not in frozen)
@@ -144,7 +163,7 @@ def _attention_outputs_and_gradients(batch, tokens, frozen):
         None,
         *(leaves[name].transpose(1, 2) for name in ("query", "key", "value")),
         attention_mask,
-        128**-0.5,
+        HEAD_DIM**-0.5,
         position_bias=leaves["bias"],
         sinks=leaves["sinks"].transpose(1, 2).unsqueeze(-1),
     )
@@ -152,32 +171,85 @@ def _attention_outputs_and_gradients(batch, tokens, frozen):
     return out.detach(), *(leaf.grad for name, leaf in leaves.items() if name not in frozen)
 
 
+def _warmed_model():
+    """The bf16 tiny Inkling-2-Mini at the attention's shape, after the load-time warm-up over an empty cache, so a
+    variant the warm-up missed shows as a new binary; and the binaries it compiled."""
+    register_inkling2_relative_flex()
+    torch.manual_seed(0)
+    shape = {"num_attention_heads": HEADS, "num_key_value_heads": KV_HEADS, "head_dim": HEAD_DIM}
+    overrides = shape | {f"swa_{name}": value for name, value in shape.items()}
+    model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"], overrides=overrides)
+    model = model.to("cuda", torch.bfloat16).train()
+    model.config._attn_implementation = INKLING2_RELATIVE_FLEX
+    for kernel in (attention_sink._sink_fwd_kernel, attention_sink._sink_bwd_kernel):
+        kernel.device_caches.clear()
+    inkling2_family.warm_attention_sinks(model)
+    warmed = _binaries()
+    assert warmed == [1, 3], f"premise: one forward binary and one per set of gradients, got {warmed}"
+    return model, warmed
+
+
 def _binaries() -> list[int]:
     kernels = (attention_sink._sink_fwd_kernel, attention_sink._sink_bwd_kernel)
     return [len(kernel.device_caches[torch.cuda.current_device()][0]) for kernel in kernels]
 
 
+def _counting_pairs():
+    """``patch`` of the pair's ``apply`` that counts its calls."""
+    pair = attention_sink._FusedAttentionSink
+    return patch.object(pair, "apply", wraps=pair.apply)
+
+
 def test_the_attention_takes_the_pair_and_compiles_nothing_after_the_warmup():
-    for kernel in (attention_sink._sink_fwd_kernel, attention_sink._sink_bwd_kernel):
-        kernel.device_caches.clear()
-    warm_attention_sink_kernels(torch.device("cuda", 0), torch.bfloat16, torch.bfloat16, 24, 128)
-    warmed = _binaries()
-    assert warmed == [1, 3], f"premise: one forward binary and one per set of gradients, got {warmed}"
+    _, warmed = _warmed_model()
     for batch, tokens in ((1, 77), (1, 333), (1, 1024), (3, 200)):
         for frozen in ((), ("sinks",), ("query", "key", "value", "bias")):
             label = f"B{batch} T{tokens} frozen={frozen}"
-            apply = attention_sink._FusedAttentionSink.apply
-            with patch.object(attention_sink._FusedAttentionSink, "apply", wraps=apply) as pair:
+            with _counting_pairs() as pair:
                 fused = _attention_outputs_and_gradients(batch, tokens, frozen)
             pair.assert_called_once()
             assert pair.call_args.args[0].dtype == torch.bfloat16
-            with patch.object(inkling2_relative_flex, "fused_attention_sink_enabled", lambda: False):
-                eager = _attention_outputs_and_gradients(batch, tokens, frozen)
+            with patch.object(inkling2_family, "fused_attention_sink_enabled", lambda: False):
+                with _counting_pairs() as pair:
+                    eager = _attention_outputs_and_gradients(batch, tokens, frozen)
+            pair.assert_not_called()
             for index, (actual, expected) in enumerate(zip(fused, eager, strict=True)):
                 assert actual.dtype == expected.dtype and torch.isfinite(actual).all(), f"{label}: {index}"
                 rel = max_abs_rel_err(actual, expected)
                 assert rel < 1e-2, f"{label}: {index} rel err {rel:.2e}"
     assert _binaries() == warmed, "a call compiled a variant the warm-up missed"
+
+
+def test_a_lora_step_compiles_nothing_after_the_warmup():
+    """Adapters on one attention projection, every base weight frozen after the warm-up. The first layer's input takes
+    no gradient: with adapters on ``q_proj`` its sinks take none, with adapters on ``sink_proj`` they alone do. Every
+    layer above takes all three. So two steps run each set of gradients."""
+    for target, first_layer in (("q_proj.linear", (True, True, False)), ("sink_proj", (False, False, True))):
+        model, warmed = _warmed_model()
+        layouts = inkling2_relative_flex.attention_sink_layouts(model)
+        lora = LoraConfig(r=4, target_modules=rf".*\.{re.escape(target)}")
+        model = get_peft_model(model, lora, autocast_adapter_dtype=False)
+        assert inkling2_relative_flex.attention_sink_layouts(model) == layouts, "the warm-up reads adapted layers too"
+        adapters = {name: p for name, p in model.named_parameters() if p.requires_grad}
+        assert adapters and all("lora_" in name for name in adapters), "premise: every base weight is frozen"
+        with torch.no_grad():
+            for name, parameter in adapters.items():
+                if "lora_B" in name:  # zero at init, which would hide lora_A's gradient
+                    parameter.normal_(std=0.1)
+        generator = torch.Generator(device="cuda").manual_seed(5)
+        for tokens in (77, 333):
+            model.zero_grad(set_to_none=True)
+            input_ids = torch.randint(3, 500, (1, tokens), generator=generator, device="cuda")
+            with _counting_pairs() as pair:
+                logits = model(input_ids=input_ids, use_cache=False).logits
+            grad_sets = [tuple(t.requires_grad for t in call.args) for call in pair.call_args_list]
+            assert len(grad_sets) == sum(layer_passes(model.config)), f"{target}: {len(grad_sets)} calls"
+            assert grad_sets[0] == first_layer and set(grad_sets[1:]) == {(True, True, True)}, f"{target}: {grad_sets}"
+            logits.float().square().mean().backward()
+            for name, parameter in adapters.items():
+                assert parameter.grad is not None and torch.isfinite(parameter.grad).all(), f"{name} T{tokens}"
+                assert parameter.grad.any(), f"{name} T{tokens}: a zero gradient"
+        assert _binaries() == warmed, f"{target}: a step compiled a variant the warm-up missed"
 
 
 @gpu_test_main(exact_world_size=1, prefix="attention_sink", partial_state=False)
@@ -198,6 +270,11 @@ def run(ctx) -> dict:
         checks,
         "the_attention_takes_the_pair_and_compiles_nothing_after_the_warmup",
         test_the_attention_takes_the_pair_and_compiles_nothing_after_the_warmup,
+    )
+    record_check(
+        checks,
+        "a_lora_step_compiles_nothing_after_the_warmup",
+        test_a_lora_step_compiles_nothing_after_the_warmup,
     )
     return {"checks": checks}
 

@@ -15,7 +15,11 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
-from halo.kernels.attention_sink import fused_attention_sink_enabled, warm_attention_sink_kernels
+from halo.kernels.attention_sink import (
+    fused_attention_sink,
+    fused_attention_sink_enabled,
+    warm_attention_sink_kernels,
+)
 from halo.kernels.block_residual import (
     fused_block_residual,
     fused_block_residual_enabled,
@@ -40,7 +44,12 @@ from halo.kernels.softcapped_glu import (
     fused_softcapped_silu_mul,
     warm_softcapped_glu_kernels,
 )
-from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, attention_sink_layouts
+from halo.models.attention.inkling2_relative_flex import (
+    INKLING2_RELATIVE_FLEX,
+    attention_sink_eager,
+    attention_sink_layouts,
+    install_cuda_sink_forward,
+)
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -243,6 +252,22 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     # [..., blocks, 4], normalized over the blocks -> [..., 4, hidden]
     weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
     return weights.transpose(-1, -2) @ stacked_states
+
+
+def _takes_fused_sink(attended: torch.Tensor) -> bool:
+    """A bf16 output with the knob on. Under autocast the sinks arrive at autocast's dtype, not ``sink_proj``'s the
+    load-time warm-up compiles for, and the step would compile."""
+    return (
+        attended.dtype == torch.bfloat16
+        and fused_attention_sink_enabled()
+        and not torch.is_autocast_enabled(attended.device.type)
+    )
+
+
+def _cuda_sink_forward(attended: torch.Tensor, lse: torch.Tensor, sinks: torch.Tensor) -> torch.Tensor:
+    """``inkling2_relative_flex``'s sinks on CUDA: the fused kernel pair on a bf16 output, else the eager ops."""
+    sink = fused_attention_sink if _takes_fused_sink(attended) else attention_sink_eager
+    return sink(attended, lse, sinks)
 
 
 def _relative_distance_forward(upstream):
@@ -717,6 +742,7 @@ def apply_inkling2_patches() -> None:
     register_kernel_warmup(warm_l2_clips)
     register_kernel_warmup(warm_short_convolutions)
     register_kernel_warmup(warm_attention_sinks)
+    install_cuda_sink_forward(_cuda_sink_forward)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate

@@ -1,9 +1,13 @@
 #!/usr/bin/env python
 """Inkling 2's attention sink: the closed-form gradient the kernel pair computes term for term is autograd's in fp64,
 queries with no key in reach (``lse`` -inf) included, and ``inkling2_relative_flex`` hands the pair every row of its
-batch and its tokens alone, in one launch forward and one backward. The launches run in torch over the strides the
-kernels read; the Triton bodies are `tests/gpu/kernels/test_attention_sink.py`'s."""
+batch and its tokens alone, in one launch forward and one backward; CUDA states the pair does not take run the eager ops,
+and the modules other families import load without Triton. The launches run in torch over the strides the kernels read;
+the Triton bodies are `tests/gpu/kernels/test_attention_sink.py`'s."""
 
+import os
+import subprocess
+import sys
 from unittest import mock
 
 import pytest
@@ -14,12 +18,14 @@ from torch.nn.attention.flex_attention import flex_attention
 from halo.kernels import attention_sink
 from halo.kernels.attention_sink import (
     attention_sink_closed_form,
-    attention_sink_eager,
     fused_attention_sink,
     warm_attention_sink_kernels,
 )
 from halo.models.attention import inkling2_relative_flex
+from halo.models.attention.inkling2_relative_flex import attention_sink_eager
+from halo.models.families import inkling2 as inkling2_family
 from tests.common.flex_sliding import no_device_check
+from tests.common.repo import REPO_ROOT
 
 HEADS, WIDTH = 4, 16
 # fp64 on both sides, far below a gradient missing a term (~0.1).
@@ -149,7 +155,8 @@ def test_the_attention_takes_the_pair_once_each_way_and_matches_the_eager_tail(
 ):
     eager = _flex_outputs_and_gradients(batch, tokens, frozen)
     assert launches[0].grids == [], "premise: a CPU call runs the eager ops"
-    monkeypatch.setattr(inkling2_relative_flex, "_takes_fused_sink", lambda out: True)
+    inkling2_family.apply_inkling2_patches()
+    monkeypatch.setattr(inkling2_relative_flex, "_apply_sinks", inkling2_family._cuda_sink_forward)
     fused = _flex_outputs_and_gradients(batch, tokens, frozen)
     grid = (-(-tokens // attention_sink._BLOCK_T), HEADS, batch)
     assert [launch.grids for launch in launches] == [[grid], [grid]]
@@ -198,19 +205,68 @@ def test_an_unsupported_layout_raises(change, message):
         fused_attention_sink(*change(attended, lse, sinks))
 
 
-def test_only_a_bf16_cuda_output_outside_autocast_takes_the_pair(monkeypatch):
-    def takes(dtype=torch.bfloat16, is_cuda=True):
-        out = mock.Mock(is_cuda=is_cuda, dtype=dtype, device=torch.device("cuda" if is_cuda else "cpu"))
-        return inkling2_relative_flex._takes_fused_sink(out)
+def _cuda_states(dtype: torch.dtype = torch.bfloat16) -> mock.Mock:
+    return mock.Mock(is_cuda=True, dtype=dtype, device=torch.device("cuda"))
 
-    assert takes()
-    assert not takes(dtype=torch.float32)
-    assert not takes(is_cuda=False)
-    with monkeypatch.context() as patched:
-        patched.setattr(torch, "is_autocast_enabled", lambda device_type: True)
-        assert not takes()
-    monkeypatch.setattr(inkling2_relative_flex, "fused_attention_sink_enabled", lambda: False)
-    assert not takes()
+
+def test_cuda_states_take_the_forward_the_family_patch_installs_and_refuse_none(monkeypatch):
+    """No silent fallback: with no forward installed a CUDA call raises, and a CPU call never reads the installed."""
+    attended, lse, sinks, _ = _states(torch.float32)
+    monkeypatch.setattr(inkling2_relative_flex, "_cuda_sink_forward", None)
+    with pytest.raises(RuntimeError, match="apply_inkling2_patches"):
+        inkling2_relative_flex._apply_sinks(_cuda_states(), lse, sinks)
+    eager = attention_sink_eager(attended, lse, sinks)
+    assert torch.equal(inkling2_relative_flex._apply_sinks(attended, lse, sinks), eager)
+
+    inkling2_family.apply_inkling2_patches()
+    assert inkling2_relative_flex._cuda_sink_forward is inkling2_family._cuda_sink_forward
+    monkeypatch.setattr(inkling2_family, "fused_attention_sink", lambda *states: "fused")
+    assert inkling2_relative_flex._apply_sinks(_cuda_states(), lse, sinks) == "fused"
+    assert torch.equal(inkling2_relative_flex._apply_sinks(attended, lse, sinks), eager)
+
+
+@pytest.mark.parametrize("eager_case", ["fp32", "autocast", "knob off"])
+def test_cuda_states_the_pair_does_not_take_run_the_eager_ops(monkeypatch, eager_case):
+    inkling2_family.apply_inkling2_patches()
+    monkeypatch.setattr(inkling2_family, "fused_attention_sink", lambda *states: "fused")
+    monkeypatch.setattr(inkling2_family, "attention_sink_eager", lambda *states: "eager")
+    assert inkling2_relative_flex._apply_sinks(_cuda_states(), None, None) == "fused", "premise"
+    if eager_case == "autocast":
+        monkeypatch.setattr(torch, "is_autocast_enabled", lambda device_type: device_type == "cuda")
+    if eager_case == "knob off":
+        monkeypatch.setattr(inkling2_family, "fused_attention_sink_enabled", lambda: False)
+    states = _cuda_states(torch.float32 if eager_case == "fp32" else torch.bfloat16)
+    assert inkling2_relative_flex._apply_sinks(states, None, None) == "eager"
+
+
+# What a family other than Inkling 2, or a host that launches no kernel, imports.
+_TRITON_FREE_MODULES = (
+    "halo.models.attention.selection",
+    "halo.models.moe.family_specs",
+    "halo.configs.parallelism_arguments",
+    "halo.data.collators.factory",
+    "halo.checkpoint.config_export",
+)
+
+
+def _import_without_triton(*modules: str) -> subprocess.CompletedProcess:
+    script = "import importlib, sys; sys.modules['triton'] = None; [importlib.import_module(m) for m in sys.argv[1:]]"
+    return subprocess.run(
+        [sys.executable, "-c", script, *modules],
+        capture_output=True,
+        text=True,
+        cwd=REPO_ROOT,
+        # Pinned to this tree: the images bake a repo copy on PYTHONPATH.
+        env={**os.environ, "PYTHONPATH": str(REPO_ROOT)},
+        timeout=300,
+    )
+
+
+def test_modules_every_family_imports_load_without_triton():
+    blocked = _import_without_triton("halo.kernels.attention_sink")
+    assert blocked.returncode != 0 and "triton" in blocked.stderr, "premise: the subprocess blocks triton"
+    imported = _import_without_triton(*_TRITON_FREE_MODULES)
+    assert imported.returncode == 0, imported.stderr[-2000:]
 
 
 if __name__ == "__main__":

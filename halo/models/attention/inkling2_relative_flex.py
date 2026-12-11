@@ -6,6 +6,7 @@ KV-cache decode step runs the eager attention."""
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import NamedTuple
 
 import torch
@@ -14,8 +15,6 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_block_mask, flex_attention
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
-
-from halo.kernels.attention_sink import attention_sink_eager, fused_attention_sink, fused_attention_sink_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -136,15 +135,36 @@ def inkling2_relative_flex_mask(batch_size: int, q_length: int, kv_length: int, 
     return mask(batch_size=batch_size, q_length=q_length, kv_length=kv_length, **kwargs)
 
 
-def _takes_fused_sink(out: torch.Tensor) -> bool:
-    """A bf16 CUDA output with the knob on. Under autocast the sinks arrive at autocast's dtype, not ``sink_proj``'s the
-    load-time warm-up compiles for, and the step would compile."""
-    return (
-        out.is_cuda
-        and out.dtype == torch.bfloat16
-        and fused_attention_sink_enabled()
-        and not torch.is_autocast_enabled(out.device.type)
-    )
+def attention_sink_eager(attended: torch.Tensor, lse: torch.Tensor, sinks: torch.Tensor) -> torch.Tensor:
+    """``[B, H, T, D]`` ``attended`` scaled in fp32 by ``sigmoid(lse - sinks)``, as contiguous ``[B, T, H, D]`` at its
+    own dtype; fp32 ``lse`` ``[B, H, T]``, ``sinks`` ``[B, H, T, 1]``."""
+    share = torch.sigmoid(lse - sinks.squeeze(-1).float())
+    scaled = (attended.float() * share.unsqueeze(-1)).to(attended.dtype)
+    return scaled.transpose(1, 2).contiguous()
+
+
+# ``(attended, lse, sinks)`` as :func:`attention_sink_eager` takes them.
+SinkForward = Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
+
+_cuda_sink_forward: SinkForward | None = None
+
+
+def install_cuda_sink_forward(forward: SinkForward) -> None:
+    """``forward`` applies the sinks on CUDA. The family patch hands it in, so this module, which every family's
+    attention selection imports, loads on a host without Triton."""
+    global _cuda_sink_forward
+    _cuda_sink_forward = forward
+
+
+def _apply_sinks(attended: torch.Tensor, lse: torch.Tensor, sinks: torch.Tensor) -> torch.Tensor:
+    if not attended.is_cuda:
+        return attention_sink_eager(attended, lse, sinks)
+    if _cuda_sink_forward is None:
+        raise RuntimeError(
+            f"{INKLING2_RELATIVE_FLEX} has no sink forward for CUDA: apply_inkling2_patches, which every model load "
+            "runs, installs it."
+        )
+    return _cuda_sink_forward(attended, lse, sinks)
 
 
 def inkling2_relative_flex_attention(
@@ -241,9 +261,8 @@ def inkling2_relative_flex_attention(
             normalizers.append(aux.lse)
     # A cat of one row would copy it.
     out, lse = (parts[0] if batch == 1 else torch.cat(parts) for parts in (outputs, normalizers))
-    apply_sinks = fused_attention_sink if _takes_fused_sink(out) else attention_sink_eager
     # A query with no key in reach has lse -inf, so a zero share: it attends to the sink alone, as on the eager path.
-    return apply_sinks(out[:, :, :length], lse[:, :, :length], sinks), None
+    return _apply_sinks(out[:, :, :length], lse[:, :, :length], sinks), None
 
 
 def register_inkling2_relative_flex() -> str:
