@@ -176,19 +176,18 @@ def test_one_forward_builds_each_block_mask_once():
 
 
 def _kernel_leaves(batch: int, length: int) -> dict[str, torch.Tensor]:
-    """Leaves in the layouts the layers hand over: query, key, value and relative logits ``[B, seq, heads, ...]``,
-    sinks ``[B, heads, seq, 1]``."""
+    """Leaves in the layouts the layers hand over: query, key and value ``[B, seq, heads, ...]``, relative logits
+    ``[B, heads, seq, rel_extent]`` and sinks ``[B, heads, seq, 1]``."""
     generator = torch.Generator().manual_seed(batch * 1000 + length)
-    shapes = {"query": (4, 16), "key": (2, 16), "value": (2, 16), "position_bias": (4, 32)}
+    shapes = {"query": (4, 16), "key": (2, 16), "value": (2, 16)}
     leaves = {name: torch.randn(batch, length, *shape, generator=generator) for name, shape in shapes.items()}
+    leaves["position_bias"] = torch.randn(batch, 4, length, 32, generator=generator)
     leaves["sinks"] = torch.randn(batch, 4, length, 1, generator=generator)
     return {name: leaf.requires_grad_() for name, leaf in leaves.items()}
 
 
 def _kernel_call(leaves: dict[str, torch.Tensor], attention_mask: torch.Tensor | None) -> torch.Tensor:
-    query, key, value, position_bias = (
-        leaves[name].transpose(1, 2) for name in ("query", "key", "value", "position_bias")
-    )
+    query, key, value = (leaves[name].transpose(1, 2) for name in ("query", "key", "value"))
     out, _ = kernel.inkling2_relative_flex_attention(
         None,
         query,
@@ -197,7 +196,7 @@ def _kernel_call(leaves: dict[str, torch.Tensor], attention_mask: torch.Tensor |
         attention_mask,
         0.25,
         sliding_window=40,
-        position_bias=position_bias,
+        position_bias=leaves["position_bias"],
         sinks=leaves["sinks"],
     )
     return out
