@@ -513,5 +513,32 @@ def test_a_pin_the_kernel_replaces_is_named_in_a_warning(monkeypatch, caplog):
         assert "ignoring attn_implementation" not in caplog.text
 
 
+class _Query:
+    """What the tile choice reads of a query, as one on a GPU."""
+
+    def __init__(self, dtype, head_dim, device="cuda"):
+        self.dtype, self.shape, self.device = dtype, (1, 4, 200, head_dim), torch.device(device)
+
+
+@pytest.mark.parametrize(
+    ("capability", "query", "expected"),
+    [
+        ((9, 0), _Query(torch.bfloat16, 128), kernel._SM90_KERNEL_OPTIONS),
+        ((9, 0), _Query(torch.bfloat16, 192), kernel._KERNEL_OPTIONS),
+        ((10, 0), _Query(torch.bfloat16, 128), kernel._KERNEL_OPTIONS),
+        ((12, 0), _Query(torch.bfloat16, 128), kernel._KERNEL_OPTIONS),
+        ((8, 0), _Query(torch.bfloat16, 128), kernel._KERNEL_OPTIONS),
+        ((9, 0), _Query(torch.float32, 128), None),
+        ((9, 0), _Query(torch.bfloat16, 128, "cpu"), kernel._KERNEL_OPTIONS),
+    ],
+    ids=["hopper", "hopper-wide-head", "sm100", "sm120", "ampere", "fp32", "cpu"],
+)
+def test_hopper_tiles_reach_only_hopper_at_the_head_width_they_were_measured_at(
+    monkeypatch, capability, query, expected
+):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
+    assert kernel._resolve_kernel_options(query) is expected
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

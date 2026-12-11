@@ -35,6 +35,22 @@ _ATTENTION_CLASSES = (
 # Backward tiles of the 16-bit head_dim-128 kernels: the defaults, with a score_mod reading a captured tensor, exceed
 # SM100's 227 KiB of shared memory per block. fp32 inputs keep the defaults, whose fp32 accumulation these tiles drop.
 _KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 32}
+# Hopper's, for the same kernels: the fastest of a sweep on one H200 over forward and backward tiles, pipeline stages and
+# warps. They set only the order the softmax and the gradients accumulate in, at fp32 as above.
+_SM90_KERNEL_OPTIONS = {
+    "BLOCK_M1": 16,
+    "BLOCK_N1": 64,
+    "BLOCK_M2": 64,
+    "BLOCK_N2": 16,
+    "bwd_num_stages": 3,
+    "bwd_num_warps": 4,
+    "fwd_BLOCK_M": 64,
+    "fwd_BLOCK_N": 128,
+    "fwd_num_stages": 2,
+    "fwd_num_warps": 8,
+}
+# The head width the sweep measured; a wider tile needs more of Hopper's shared memory.
+_SM90_HEAD_DIM = 128
 
 # FlexAttention's block-sparsity tile.
 _TILE = 128
@@ -58,6 +74,14 @@ class _WarmupCall(NamedTuple):
     head_dim: int
     extent: int
     scaling: float
+
+
+def _resolve_kernel_options(query: torch.Tensor) -> dict[str, int] | None:
+    """FlexAttention's tiles for ``query``'s dtype, head width and GPU."""
+    if query.dtype == torch.float32:
+        return None
+    on_hopper = query.device.type == "cuda" and torch.cuda.get_device_capability(query.device) == (9, 0)
+    return _SM90_KERNEL_OPTIONS if on_hopper and query.shape[-1] == _SM90_HEAD_DIM else _KERNEL_OPTIONS
 
 
 def _first_keys(position_ids: torch.Tensor, window: int | None, batch: int, length: int) -> torch.Tensor:
@@ -241,6 +265,7 @@ def inkling2_relative_flex_attention(
         query, key, value, position_bias = (
             t if t.requires_grad else t.detach().requires_grad_() for t in (query, key, value, position_bias)
         )
+    kernel_options = _resolve_kernel_options(query)
     outputs, normalizers = [], []
     with torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
         # Not t[row : row + 1]: a slice's backward zero-fills a whole-batch gradient per row, split's is one cat.
@@ -255,7 +280,7 @@ def inkling2_relative_flex_attention(
                 scale=scaling,
                 enable_gqa=key.shape[1] != query.shape[1],
                 return_aux=AuxRequest(lse=True),
-                kernel_options=None if query.dtype == torch.float32 else _KERNEL_OPTIONS,
+                kernel_options=kernel_options,
             )
             outputs.append(out)
             normalizers.append(aux.lse)
