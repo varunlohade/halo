@@ -4,10 +4,13 @@ the loaded model, and each warms the layouts read off that model's modules, skip
 and a model without the modules; each kernel warm-up runs every operand layout and block count a step selects, forward
 and backward. The kernels themselves run in ``tests/gpu/kernels``."""
 
+import re
+
 import pytest
 import torch
+from peft import LoraConfig, get_peft_model
 
-from halo.kernels import block_residual, l2_clip, message_gate, short_convolution, softcapped_glu
+from halo.kernels import block_residual, l2_clip, message_gate, output_gate, short_convolution, softcapped_glu
 from halo.model_loading import finalization
 from halo.model_loading.finalization import finalize_loaded_model
 from halo.models import kernel_warmups
@@ -82,6 +85,14 @@ def clip_warmed(monkeypatch):
 
 
 @pytest.fixture
+def output_gate_warmed(monkeypatch):
+    calls = []
+    _on_cuda(monkeypatch, "output_gate_layouts")
+    monkeypatch.setattr(inkling2_family, "warm_output_gate_kernels", lambda *arguments: calls.append(arguments))
+    return calls
+
+
+@pytest.fixture
 def convolution_warmed(monkeypatch):
     calls = []
     _on_cuda(monkeypatch, "short_convolution_layouts")
@@ -104,6 +115,7 @@ def test_the_family_patch_registers_each_warmup_once():
         inkling2_family.warm_attention_residuals,
         inkling2_family.warm_message_gates,
         inkling2_family.warm_l2_clips,
+        inkling2_family.warm_output_gates,
         inkling2_family.warm_short_convolutions,
     ]
 
@@ -225,6 +237,64 @@ def test_a_lora_run_steps_only_on_clip_variants_the_load_warmed(monkeypatch, min
     assert stepped <= warmed, f"variants a step launched that the warm-up did not compile: {stepped - warmed}"
 
 
+def test_finalizing_warms_the_output_gate_at_the_projections_dtypes_and_width(output_gate_warmed, mini):
+    next(module for module in mini.modules() if hasattr(module, "gate_proj")).gate_proj.float()
+    finalize_loaded_model(mini)
+    config = mini.config.get_text_config()
+    width = config.num_attention_heads * config.head_dim
+    assert sorted(output_gate_warmed, key=str) == [
+        (CUDA, torch.bfloat16, logits_dtype, width) for logits_dtype in (torch.bfloat16, torch.float32)
+    ]
+
+
+class _RecordedOutputGate(torch.autograd.Function):
+    """The kernel pair's contract in torch; each backward adds the variant it would launch to ``seen``: both dtypes,
+    the width, and whether the attention output and the logits take a gradient."""
+
+    @staticmethod
+    def forward(ctx, attn_output, logits, seen):
+        ctx.save_for_backward(attn_output, logits)
+        ctx.seen = seen
+        return output_gate.output_gate_eager(attn_output, logits)
+
+    @staticmethod
+    def backward(ctx, grad):
+        attn_output, logits = ctx.saved_tensors
+        needs = ctx.needs_input_grad[:2]
+        ctx.seen.add((attn_output.dtype, logits.dtype, logits.shape[-1], *needs))
+        grads = output_gate.output_gate_closed_form(attn_output.float(), logits.float(), grad.float())
+        dtypes = (attn_output.dtype, logits.dtype)
+        return *(g.to(dtype) if need else None for g, dtype, need in zip(grads, dtypes, needs, strict=True)), None
+
+
+@pytest.mark.parametrize("target", ["q_proj.linear", "o_proj.linear"])
+def test_a_lora_run_steps_only_on_output_gate_variants_the_load_warmed(monkeypatch, mini, target):
+    """The warm-up runs at load, while every weight trains; a LoRA run then freezes every base weight and trains
+    adapters on one attention linear. With it on ``q_proj.linear`` the first layer's gate logits take no gradient, its
+    attention output does. Each variant that step launches must be one the warm-up compiled."""
+    warmed, stepped = set(), set()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(finalization, "apply_fla_launch_options", lambda: None)
+    layouts, warm = inkling2_family.output_gate_layouts, output_gate.warm_output_gate_kernels
+    monkeypatch.setattr(
+        inkling2_family, "output_gate_layouts", lambda model: {(CUDA, *item[1:]) for item in layouts(model)}
+    )
+    monkeypatch.setattr(
+        inkling2_family, "warm_output_gate_kernels", lambda device, *layout: warm(torch.device("cpu"), *layout)
+    )
+    monkeypatch.setattr(output_gate, "fused_output_gate", lambda *args: _RecordedOutputGate.apply(*args, warmed))
+    monkeypatch.setattr(inkling2_family, "fused_output_gate", lambda *args: _RecordedOutputGate.apply(*args, stepped))
+    monkeypatch.setattr(inkling2_family, "_takes_fused_output_gate", lambda attn_output: True)
+    finalize_loaded_model(mini)
+    peft_model = get_peft_model(mini, LoraConfig(r=4, target_modules=rf".*self_attn\.{re.escape(target)}"))
+    input_ids = torch.randint(0, TINY_INKLING2_TEXT["unpadded_vocab_size"], (1, 12))
+    peft_model(input_ids=input_ids).logits.float().square().mean().backward()
+    assert (torch.bfloat16, torch.bfloat16, HIDDEN, True, True) in stepped
+    one_sided = (torch.bfloat16, torch.bfloat16, HIDDEN, True, False)
+    assert (one_sided in stepped) == (target == "q_proj.linear"), stepped
+    assert stepped <= warmed, f"variants a step launched that the warm-up did not compile: {stepped - warmed}"
+
+
 def test_finalizing_warms_every_convolution_layout_at_the_run_dtype_and_fp32(convolution_warmed, mini):
     finalize_loaded_model(mini)
     expected = [
@@ -252,12 +322,21 @@ def test_an_fp32_model_warms_its_convolutions_at_one_state_dtype(convolution_war
         "fused_block_residual_enabled",
         "fused_message_gate_enabled",
         "fused_l2_clip_enabled",
+        "fused_output_gate_enabled",
         "fused_short_convolution_enabled",
     ],
-    ids=["glu", "residual", "gate", "clip", "convolution"],
+    ids=["glu", "residual", "gate", "clip", "output_gate", "convolution"],
 )
 def test_a_knob_off_warms_nothing_of_its_kernel(
-    glu_warmed, residual_warmed, gate_warmed, clip_warmed, convolution_warmed, mini, monkeypatch, switch
+    glu_warmed,
+    residual_warmed,
+    gate_warmed,
+    clip_warmed,
+    output_gate_warmed,
+    convolution_warmed,
+    mini,
+    monkeypatch,
+    switch,
 ):
     monkeypatch.setattr(inkling2_family, switch, lambda: False)
     finalize_loaded_model(mini)
@@ -265,14 +344,16 @@ def test_a_knob_off_warms_nothing_of_its_kernel(
     assert (residual_warmed == []) == (switch == "fused_block_residual_enabled")
     assert (gate_warmed == []) == (switch == "fused_message_gate_enabled")
     assert (clip_warmed == []) == (switch == "fused_l2_clip_enabled")
+    assert (output_gate_warmed == []) == (switch == "fused_output_gate_enabled")
     assert (convolution_warmed == []) == (switch == "fused_short_convolution_enabled")
 
 
 def test_a_model_without_the_modules_warms_nothing(
-    glu_warmed, residual_warmed, gate_warmed, clip_warmed, convolution_warmed
+    glu_warmed, residual_warmed, gate_warmed, clip_warmed, output_gate_warmed, convolution_warmed
 ):
     finalize_loaded_model(torch.nn.Linear(2, 2))
-    assert glu_warmed == residual_warmed == gate_warmed == clip_warmed == convolution_warmed == []
+    for warmed in (glu_warmed, residual_warmed, gate_warmed, clip_warmed, output_gate_warmed, convolution_warmed):
+        assert warmed == []
 
 
 def test_modules_on_cpu_or_a_host_without_cuda_warm_nothing(mini, monkeypatch):
@@ -282,6 +363,7 @@ def test_modules_on_cpu_or_a_host_without_cuda_warm_nothing(mini, monkeypatch):
         "warm_block_residual_kernels",
         "warm_message_gate_kernels",
         "warm_l2_clip_kernels",
+        "warm_output_gate_kernels",
         "warm_short_convolution_kernels",
         "warm_dynamic_short_convolution_kernels",
     ):
@@ -376,6 +458,25 @@ def test_the_clip_warmup_runs_every_gradient_set_forward_and_backward(monkeypatc
     expected = []
     for states_grad, scale_layout in grad_sets:
         expected += [(torch.bfloat16, (4, 32), states_grad, scale_layout), "backward"]
+    assert seen == expected
+
+
+def test_the_output_gate_warmup_runs_every_gradient_set_forward_and_backward(monkeypatch):
+    seen = []
+
+    def eager(attn_output, logits):
+        seen.append(
+            (attn_output.dtype, logits.dtype, logits.shape[1], attn_output.requires_grad, logits.requires_grad)
+        )
+        out = output_gate.output_gate_eager(attn_output, logits)
+        out.register_hook(lambda grad: seen.append("backward"))
+        return out
+
+    monkeypatch.setattr(output_gate, "fused_output_gate", eager)
+    output_gate.warm_output_gate_kernels(torch.device("cpu"), torch.bfloat16, torch.float32, 96)
+    expected = []
+    for grads in ((True, True), (True, False), (False, True)):
+        expected += [(torch.bfloat16, torch.float32, 96, *grads), "backward"]
     assert seen == expected
 
 

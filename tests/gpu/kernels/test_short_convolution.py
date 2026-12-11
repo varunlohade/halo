@@ -24,7 +24,7 @@ from halo.kernels.short_convolution import (
 )
 from halo.models.families import inkling2 as inkling2_family
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.numerics import max_abs_rel_err
+from tests.common.numerics import max_abs_rel_err, rounding_excess
 
 KERNEL_SIZE = 4
 # (width, heads): Inkling-2-Mini's K/V width at its 8 heads of 128, a width past the channel tile at three heads of a
@@ -75,14 +75,6 @@ def _fwd_bwd(fn, tensors, grad, trained):
     return (out.detach(), *(leaf.grad for leaf in leaves if leaf.requires_grad))
 
 
-def _rounding_excess(value, truth, slack):
-    """How far ``value`` sits past one rounding of the float64 ``truth`` to ``value``'s dtype once ``slack`` is spent;
-    at most 0 when each element is the nearest representable value, or its neighbour within ``slack`` of a midpoint."""
-    exponent = torch.frexp(truth).exponent
-    half_ulp = torch.ldexp(torch.full_like(truth, torch.finfo(value.dtype).eps), exponent - 2)
-    return ((value.double() - truth).abs() - half_ulp.where(truth != 0, 0.0) - slack).max().item()
-
-
 def _assert_close(fused, eager, exact, tol, label, held=("fused", "eager")):
     """Fused against eager to ``tol``. An output stored coarser than ``tol``, bf16 taps' gradients beside fp32 states,
     rounds once from an fp32 sum, so the two sides part by an ulp wherever that sum lands near a midpoint. The ``held``
@@ -100,7 +92,7 @@ def _assert_close(fused, eager, exact, tol, label, held=("fused", "eager")):
         assert truth.shape == reference.shape, f"{label}: output {index}"
         sides = {"fused": actual, "eager": reference}
         for side in held:
-            excess = _rounding_excess(sides[side], truth, slack + tol * truth.abs().max())
+            excess = rounding_excess(sides[side], truth, slack + tol * truth.abs().max())
             assert excess <= 0, f"{label}: output {index} ({side}) {excess:.2e} past one rounding of the float64 maths"
 
 
@@ -176,7 +168,7 @@ def test_a_wrong_gradient_fails():
         (lambda h, w: short_convolution_eager(h, w), True),
     ):
         truth = _exact(fn, (hidden, bf16_taps), grad, (True,) * 2)[2][0]
-        excess = _rounding_excess(packed[2], truth, 2e-5 * truth.abs().max())
+        excess = rounding_excess(packed[2], truth, 2e-5 * truth.abs().max())
         assert (excess > 0) == wrong, (
             f"bf16 taps' gradient against the {'crossing' if wrong else 'packed'} maths: {excess:.2e}"
         )

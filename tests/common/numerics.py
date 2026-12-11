@@ -33,6 +33,14 @@ def max_abs_rel_err(actual: torch.Tensor, reference: torch.Tensor) -> float:
     return (diff / reference.float().abs().max().clamp(min=1e-9)).item()
 
 
+def rounding_excess(value: torch.Tensor, truth: torch.Tensor, slack: torch.Tensor | float) -> float:
+    """How far ``value`` sits past one rounding of the float64 ``truth`` to ``value``'s dtype once ``slack`` is spent;
+    at most 0 when each element is the nearest representable value, or its neighbour within ``slack`` of a midpoint."""
+    exponent = torch.frexp(truth).exponent
+    half_ulp = torch.ldexp(torch.full_like(truth, torch.finfo(value.dtype).eps), exponent - 2)
+    return ((value.double() - truth).abs() - half_ulp.where(truth != 0, 0.0) - slack).max().item()
+
+
 def fro_rel_err(actual: torch.Tensor, reference: torch.Tensor) -> float:
     """Frobenius norm of the error relative to the reference's (fp64); a zero-norm reference raises, since such a
     fixture tests nothing."""

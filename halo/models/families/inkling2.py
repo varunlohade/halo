@@ -1,8 +1,8 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
 gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
 stop at the start of each packed document, the block and message attention residuals as plain matmuls, and on CUDA
-the attention residuals, the softcapped SwiGLU, Mini's message gate, the attention L2 clips and the short convolutions
-on Triton kernel pairs."""
+the attention residuals, the softcapped SwiGLU, Mini's message gate, the attention output gate, the attention L2 clips
+and the short convolutions on Triton kernel pairs."""
 
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ from halo.kernels.message_gate import (
     fused_message_gate_enabled,
     warm_message_gate_kernels,
 )
+from halo.kernels.output_gate import fused_output_gate, fused_output_gate_enabled, warm_output_gate_kernels
 from halo.kernels.short_convolution import (
     fused_dynamic_short_convolution,
     fused_short_convolution,
@@ -61,6 +62,7 @@ UPSTREAM_L2_CLIP_FORWARDS = {
     for modeling, prefix in ((inkling2_modeling, "Inkling2"), (inkling2_loop_modeling, "Inkling2Loop"))
     for clip in ("L2Clip", "ScaledL2Clip", "LogScaledL2Clip")
 }
+UPSTREAM_GATED_OUTPUT_PROJECTION_FORWARD = inkling2_modeling.Inkling2GatedOutputProjection.forward
 UPSTREAM_SHORT_CONVOLUTION_FORWARD = inkling2_modeling.Inkling2ShortConvolution.forward
 UPSTREAM_DYNAMIC_SHORT_CONVOLUTION_FORWARD = inkling2_modeling.Inkling2DynamicShortConvolution.forward
 
@@ -74,6 +76,10 @@ _SCALED_L2_CLIP_CLASSES = (
     inkling2_modeling.Inkling2LogScaledL2Clip,
     inkling2_loop_modeling.Inkling2LoopScaledL2Clip,
     inkling2_loop_modeling.Inkling2LoopLogScaledL2Clip,
+)
+_GATED_OUTPUT_PROJECTION_CLASSES = (
+    inkling2_modeling.Inkling2GatedOutputProjection,
+    inkling2_loop_modeling.Inkling2LoopGatedOutputProjection,
 )
 _ATTENTION_RESIDUAL_CLASSES = (
     inkling2_modeling.Inkling2BlockAttentionResidual,
@@ -190,6 +196,26 @@ def _log_scaled_l2_clip_forward(upstream):
             clipped = fused_l2_clip(hidden_states, self.scale, self.l2_clip.threshold)
             return self.log_scale(clipped, position_ids)
         return upstream(self, hidden_states, position_ids)
+
+    return forward
+
+
+def _takes_fused_output_gate(attn_output: torch.Tensor) -> bool:
+    """As :func:`_takes_fused_l2_clip`, for the same reason: autocast's dtype is not one the warm-up compiles for."""
+    return (
+        attn_output.is_cuda and fused_output_gate_enabled() and not torch.is_autocast_enabled(attn_output.device.type)
+    )
+
+
+def _gated_output_projection_forward(upstream):
+    """``linear(attn_output * sigmoid(gate_proj(hidden_states)))``, the gating between the two linears on the fused
+    kernel pair, else upstream's ops."""
+
+    @functools.wraps(upstream)
+    def forward(self, attn_output: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+        if _takes_fused_output_gate(attn_output):
+            return self.linear(fused_output_gate(attn_output, self.gate_proj(hidden_states)))
+        return upstream(self, attn_output, hidden_states)
 
     return forward
 
@@ -507,11 +533,19 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     verify_upstream_parameters(
         cls("LogScaledL2Clip").forward, ("self", "hidden_states", "position_ids"), "_log_scaled_l2_clip_forward"
     )
+    verify_upstream_parameters(
+        cls("GatedOutputProjection").forward,
+        ("self", "attn_output", "hidden_states"),
+        "_gated_output_projection_forward",
+    )
     patch_layer_forward(router, _router_forward)
     patch_layer_forward(cls("SoftcappedSwiGLU"), _softcapped_swiglu_forward(cls("SoftcappedSwiGLU").forward))
     patch_layer_forward(cls("L2Clip"), _l2_clip_forward(cls("L2Clip").forward))
     patch_layer_forward(cls("ScaledL2Clip"), _scaled_l2_clip_forward(cls("ScaledL2Clip").forward))
     patch_layer_forward(cls("LogScaledL2Clip"), _log_scaled_l2_clip_forward(cls("LogScaledL2Clip").forward))
+    patch_layer_forward(
+        cls("GatedOutputProjection"), _gated_output_projection_forward(cls("GatedOutputProjection").forward)
+    )
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
     patch_layer_forward(
@@ -645,6 +679,31 @@ def warm_l2_clips(model: nn.Module) -> None:
             warm_l2_clip_kernels(device, *layout)
 
 
+def output_gate_layouts(model: nn.Module) -> set[tuple[torch.device, torch.dtype, torch.dtype, int]]:
+    """``(device, attention output dtype, gate logits dtype, width)`` of each gated output projection of ``model``: the
+    attention output at the dtype and width ``linear`` takes, the logits at ``gate_proj``'s."""
+    return {
+        (
+            module.linear.weight.device,
+            module.linear.weight.dtype,
+            module.gate_proj.weight.dtype,
+            module.linear.weight.shape[1],
+        )
+        for module in model.modules()
+        if isinstance(module, _GATED_OUTPUT_PROJECTION_CLASSES)
+    }
+
+
+def warm_output_gates(model: nn.Module) -> None:
+    """Compile the output gate kernel pair each CUDA gated output projection of ``model`` runs, so no step compiles one.
+    Rank-local, no collective; a no-op with the knob off."""
+    if not fused_output_gate_enabled() or not torch.cuda.is_available():
+        return
+    for device, *layout in sorted(output_gate_layouts(model), key=str):
+        if device.type == "cuda":
+            warm_output_gate_kernels(device, *layout)
+
+
 def short_convolution_layouts(model: nn.Module) -> set[tuple[torch.device, torch.dtype, int, int]]:
     """``(device, tap dtype, width, kernel size)`` of each static short convolution of ``model``."""
     return {
@@ -704,6 +763,7 @@ def apply_inkling2_patches() -> None:
     register_kernel_warmup(warm_attention_residuals)
     register_kernel_warmup(warm_message_gates)
     register_kernel_warmup(warm_l2_clips)
+    register_kernel_warmup(warm_output_gates)
     register_kernel_warmup(warm_short_convolutions)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
