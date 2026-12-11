@@ -1,8 +1,8 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
 gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
 stop at the start of each packed document, the block and message attention residuals as plain matmuls, and on CUDA
-the attention residuals, the softcapped SwiGLU, Mini's message gate and the attention L2 clips on Triton kernel
-pairs."""
+the attention residuals, the softcapped SwiGLU, Mini's message gate, the attention L2 clips and the short convolutions
+on Triton kernel pairs."""
 
 from __future__ import annotations
 
@@ -26,6 +26,13 @@ from halo.kernels.message_gate import (
     fused_gate_mix,
     fused_message_gate_enabled,
     warm_message_gate_kernels,
+)
+from halo.kernels.short_convolution import (
+    fused_dynamic_short_convolution,
+    fused_short_convolution,
+    fused_short_convolution_enabled,
+    warm_dynamic_short_convolution_kernels,
+    warm_short_convolution_kernels,
 )
 from halo.kernels.softcapped_glu import (
     fused_softcapped_glu_enabled,
@@ -54,6 +61,8 @@ UPSTREAM_L2_CLIP_FORWARDS = {
     for modeling, prefix in ((inkling2_modeling, "Inkling2"), (inkling2_loop_modeling, "Inkling2Loop"))
     for clip in ("L2Clip", "ScaledL2Clip", "LogScaledL2Clip")
 }
+UPSTREAM_SHORT_CONVOLUTION_FORWARD = inkling2_modeling.Inkling2ShortConvolution.forward
+UPSTREAM_DYNAMIC_SHORT_CONVOLUTION_FORWARD = inkling2_modeling.Inkling2DynamicShortConvolution.forward
 
 _SOFTCAPPED_SWIGLU_CLASSES = (
     inkling2_modeling.Inkling2SoftcappedSwiGLU,
@@ -70,6 +79,14 @@ _ATTENTION_RESIDUAL_CLASSES = (
     inkling2_modeling.Inkling2BlockAttentionResidual,
     inkling2_loop_modeling.Inkling2LoopBlockAttentionResidual,
     inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual,
+)
+_SHORT_CONVOLUTION_CLASSES = (
+    inkling2_modeling.Inkling2ShortConvolution,
+    inkling2_loop_modeling.Inkling2LoopShortConvolution,
+)
+_DYNAMIC_SHORT_CONVOLUTION_CLASSES = (
+    inkling2_modeling.Inkling2DynamicShortConvolution,
+    inkling2_loop_modeling.Inkling2LoopDynamicShortConvolution,
 )
 
 # Set on the forward's ``position_ids``: per kernel size, the convolution taps that cross a document start, and
@@ -340,13 +357,40 @@ def _layer_crossing_taps(convolution, hidden_states: torch.Tensor) -> tuple[tupl
     return taps
 
 
+def _runs_fused(hidden_states, cache, kwargs) -> bool:
+    """Whether a full-sequence forward runs its kernel pair: CUDA, knob on, no autocast. Otherwise it runs the eager
+    path below, upstream's forward or, on a packed row, the eager correction."""
+    fused = (
+        cache is None
+        and hidden_states.is_cuda
+        and fused_short_convolution_enabled()
+        and not torch.is_autocast_enabled(hidden_states.device.type)
+    )
+    if fused and kwargs.get("seq_idx") is not None:
+        raise ValueError(
+            "the fused short convolutions stop their taps at document starts from position_ids, not seq_idx: Halo "
+            "never sets seq_idx for Inkling 2, whose packed documents run as one [1, N] row."
+        )
+    return fused
+
+
 def _short_convolution_forward(upstream):
     """On a packed row, the upstream convolution less the taps that reach into the previous document; a row holding
-    one document runs the upstream forward."""
+    one document runs the upstream forward. On CUDA one kernel pair runs either, casts, mask, residual and scale
+    included."""
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
+        if _runs_fused(hidden_states, cache, kwargs):
+            if self.conv1d.bias is not None:
+                raise ValueError("the fused short convolution takes no bias; upstream builds its conv1d without one")
+            positions = self.document_positions if taps else None
+            return fused_short_convolution(hidden_states, self.conv1d.weight, conv_mask, positions)
+        if hidden_states.is_cuda and hidden_states.data_ptr() % 16:
+            # causal_conv1d's channel-last kernel reads 16-byte vectors from the first state; fp32 states reach it
+            # uncopied, so a view off that alignment faults with a misaligned address.
+            hidden_states = hidden_states.clone(memory_format=torch.contiguous_format)
         if not taps:
             return upstream(
                 self,
@@ -374,11 +418,18 @@ def _short_convolution_forward(upstream):
 
 def _dynamic_short_convolution_forward(upstream):
     """On a packed row, the upstream convolution with each tap's weight zeroed where it reaches into the previous
-    document; a row holding one document runs the upstream forward."""
+    document; a row holding one document runs the upstream forward. On CUDA one kernel pair runs either around the
+    module's own ``weight_proj`` call."""
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
+        if _runs_fused(hidden_states, cache, kwargs):
+            positions = self.document_positions if taps else None
+            dynamic_weights = self.weight_proj(dynamic_input)
+            return fused_dynamic_short_convolution(
+                hidden_states, dynamic_weights, self.static_weight, self.num_heads, conv_mask, positions
+            )
         if not taps:
             return upstream(
                 self,
@@ -593,12 +644,66 @@ def warm_l2_clips(model: nn.Module) -> None:
             warm_l2_clip_kernels(device, *layout)
 
 
+def short_convolution_layouts(model: nn.Module) -> set[tuple[torch.device, torch.dtype, int, int]]:
+    """``(device, tap dtype, width, kernel size)`` of each static short convolution of ``model``."""
+    return {
+        (
+            module.conv1d.weight.device,
+            module.conv1d.weight.dtype,
+            module.conv1d.weight.shape[0],
+            module.conv_kernel_size,
+        )
+        for module in model.modules()
+        if isinstance(module, _SHORT_CONVOLUTION_CLASSES)
+    }
+
+
+def dynamic_short_convolution_layouts(
+    model: nn.Module,
+) -> set[tuple[torch.device, torch.dtype, torch.dtype, int, int, int]]:
+    """``(device, static tap dtype, weight_proj dtype, width, heads, kernel size)`` of each dynamic short convolution
+    of ``model``."""
+    return {
+        (
+            module.static_weight.device,
+            module.static_weight.dtype,
+            module.weight_proj.weight.dtype,
+            module.static_weight.shape[1],
+            module.num_heads,
+            module.conv_kernel_size,
+        )
+        for module in model.modules()
+        if isinstance(module, _DYNAMIC_SHORT_CONVOLUTION_CLASSES)
+    }
+
+
+def warm_short_convolutions(model: nn.Module) -> None:
+    """Compile both short convolution kernel pairs each CUDA convolution of ``model`` runs, so no step compiles one:
+    its states at the input embeddings' dtype and at fp32, its taps' gradient on and off. Rank-local, no collective; a
+    no-op with the knob off or no input embeddings."""
+    if not fused_short_convolution_enabled() or not torch.cuda.is_available():
+        return
+    static = [layout for layout in short_convolution_layouts(model) if layout[0].type == "cuda"]
+    dynamic = [layout for layout in dynamic_short_convolution_layouts(model) if layout[0].type == "cuda"]
+    get_input_embeddings = getattr(model, "get_input_embeddings", None)
+    if not (static or dynamic) or get_input_embeddings is None:
+        return
+    hidden_dtypes = dict.fromkeys((get_input_embeddings().weight.dtype, torch.float32))
+    for device, *layout in sorted(static, key=str):
+        for hidden_dtype in hidden_dtypes:
+            warm_short_convolution_kernels(device, hidden_dtype, *layout)
+    for device, *layout in sorted(dynamic, key=str):
+        for hidden_dtype in hidden_dtypes:
+            warm_dynamic_short_convolution_kernels(device, hidden_dtype, *layout)
+
+
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once, and the load-time warm-ups of their kernels."""
     register_kernel_warmup(warm_softcapped_glu)
     register_kernel_warmup(warm_attention_residuals)
     register_kernel_warmup(warm_message_gates)
     register_kernel_warmup(warm_l2_clips)
+    register_kernel_warmup(warm_short_convolutions)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate

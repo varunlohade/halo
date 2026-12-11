@@ -7,7 +7,7 @@ and backward. The kernels themselves run in ``tests/gpu/kernels``."""
 import pytest
 import torch
 
-from halo.kernels import block_residual, l2_clip, message_gate, softcapped_glu
+from halo.kernels import block_residual, l2_clip, message_gate, short_convolution, softcapped_glu
 from halo.model_loading import finalization
 from halo.model_loading.finalization import finalize_loaded_model
 from halo.models import kernel_warmups
@@ -21,6 +21,11 @@ EXPERT_WIDTH = TINY_INKLING2_TEXT["moe_intermediate_size"]
 # Sliding layers read one query, full-attention layers three, Mini's message read four.
 QUERY_COUNTS = (1, 3, 4)
 GATE_RANK = 8
+# Static convolutions run after each sublayer at the hidden width and on a sliding layer's K/V (2 heads of 32); the
+# dynamic ones on a full layer's K/V. Upstream's default kernel size.
+CONVOLUTION_WIDTHS = (HIDDEN, 64)
+KV_HEADS = 2
+KERNEL_SIZE = 4
 
 
 @pytest.fixture(autouse=True)
@@ -76,6 +81,22 @@ def clip_warmed(monkeypatch):
     return calls
 
 
+@pytest.fixture
+def convolution_warmed(monkeypatch):
+    calls = []
+    _on_cuda(monkeypatch, "short_convolution_layouts")
+    _on_cuda(monkeypatch, "dynamic_short_convolution_layouts")
+    monkeypatch.setattr(
+        inkling2_family, "warm_short_convolution_kernels", lambda *arguments: calls.append(("static", *arguments))
+    )
+    monkeypatch.setattr(
+        inkling2_family,
+        "warm_dynamic_short_convolution_kernels",
+        lambda *arguments: calls.append(("dynamic", *arguments)),
+    )
+    return calls
+
+
 def test_the_family_patch_registers_each_warmup_once():
     inkling2_family.apply_inkling2_patches()
     assert kernel_warmups._warmups == [
@@ -83,6 +104,7 @@ def test_the_family_patch_registers_each_warmup_once():
         inkling2_family.warm_attention_residuals,
         inkling2_family.warm_message_gates,
         inkling2_family.warm_l2_clips,
+        inkling2_family.warm_short_convolutions,
     ]
 
 
@@ -203,6 +225,26 @@ def test_a_lora_run_steps_only_on_clip_variants_the_load_warmed(monkeypatch, min
     assert stepped <= warmed, f"variants a step launched that the warm-up did not compile: {stepped - warmed}"
 
 
+def test_finalizing_warms_every_convolution_layout_at_the_run_dtype_and_fp32(convolution_warmed, mini):
+    finalize_loaded_model(mini)
+    expected = [
+        ("static", CUDA, hidden_dtype, torch.bfloat16, width, KERNEL_SIZE)
+        for width in sorted(CONVOLUTION_WIDTHS)
+        for hidden_dtype in (torch.bfloat16, torch.float32)
+    ]
+    expected += [
+        ("dynamic", CUDA, hidden_dtype, torch.bfloat16, torch.bfloat16, 64, KV_HEADS, KERNEL_SIZE)
+        for hidden_dtype in (torch.bfloat16, torch.float32)
+    ]
+    assert sorted(convolution_warmed, key=str) == sorted(expected, key=str)
+
+
+def test_an_fp32_model_warms_its_convolutions_at_one_state_dtype(convolution_warmed):
+    finalize_loaded_model(tiny_family_model(TINY_MOE_FAMILIES["inkling2_text"]))
+    assert {call[2:4] for call in convolution_warmed} == {(torch.float32, torch.float32)}
+    assert {call[0] for call in convolution_warmed} == {"static", "dynamic"}
+
+
 @pytest.mark.parametrize(
     "switch",
     [
@@ -210,11 +252,12 @@ def test_a_lora_run_steps_only_on_clip_variants_the_load_warmed(monkeypatch, min
         "fused_block_residual_enabled",
         "fused_message_gate_enabled",
         "fused_l2_clip_enabled",
+        "fused_short_convolution_enabled",
     ],
-    ids=["glu", "residual", "gate", "clip"],
+    ids=["glu", "residual", "gate", "clip", "convolution"],
 )
 def test_a_knob_off_warms_nothing_of_its_kernel(
-    glu_warmed, residual_warmed, gate_warmed, clip_warmed, mini, monkeypatch, switch
+    glu_warmed, residual_warmed, gate_warmed, clip_warmed, convolution_warmed, mini, monkeypatch, switch
 ):
     monkeypatch.setattr(inkling2_family, switch, lambda: False)
     finalize_loaded_model(mini)
@@ -222,11 +265,14 @@ def test_a_knob_off_warms_nothing_of_its_kernel(
     assert (residual_warmed == []) == (switch == "fused_block_residual_enabled")
     assert (gate_warmed == []) == (switch == "fused_message_gate_enabled")
     assert (clip_warmed == []) == (switch == "fused_l2_clip_enabled")
+    assert (convolution_warmed == []) == (switch == "fused_short_convolution_enabled")
 
 
-def test_a_model_without_the_modules_warms_nothing(glu_warmed, residual_warmed, gate_warmed, clip_warmed):
+def test_a_model_without_the_modules_warms_nothing(
+    glu_warmed, residual_warmed, gate_warmed, clip_warmed, convolution_warmed
+):
     finalize_loaded_model(torch.nn.Linear(2, 2))
-    assert glu_warmed == residual_warmed == gate_warmed == clip_warmed == []
+    assert glu_warmed == residual_warmed == gate_warmed == clip_warmed == convolution_warmed == []
 
 
 def test_modules_on_cpu_or_a_host_without_cuda_warm_nothing(mini, monkeypatch):
@@ -236,6 +282,8 @@ def test_modules_on_cpu_or_a_host_without_cuda_warm_nothing(mini, monkeypatch):
         "warm_block_residual_kernels",
         "warm_message_gate_kernels",
         "warm_l2_clip_kernels",
+        "warm_short_convolution_kernels",
+        "warm_dynamic_short_convolution_kernels",
     ):
         monkeypatch.setattr(inkling2_family, name, lambda *arguments: calls.append(arguments))
     finalize_loaded_model(mini)
@@ -329,6 +377,43 @@ def test_the_clip_warmup_runs_every_gradient_set_forward_and_backward(monkeypatc
     for states_grad, scale_layout in grad_sets:
         expected += [(torch.bfloat16, (4, 32), states_grad, scale_layout), "backward"]
     assert seen == expected
+
+
+def test_the_convolution_warmups_run_forward_and_backward_with_the_taps_trained_and_frozen(monkeypatch):
+    seen = []
+
+    def recording(name, eager):
+        def fused(hidden, *arguments):
+            taps = arguments[0] if name == "static" else arguments[1]
+            seen.append((name, hidden.dtype, taps.dtype, taps.requires_grad))
+            out = eager(hidden, *arguments)
+            out.register_hook(lambda grad: seen.append(f"{name} backward"))
+            return out
+
+        return fused
+
+    monkeypatch.setattr(
+        short_convolution, "fused_short_convolution", recording("static", short_convolution.short_convolution_eager)
+    )
+    monkeypatch.setattr(
+        short_convolution,
+        "fused_dynamic_short_convolution",
+        recording("dynamic", short_convolution.dynamic_short_convolution_eager),
+    )
+    short_convolution.warm_short_convolution_kernels(torch.device("cpu"), torch.float32, torch.bfloat16, 64, 4)
+    short_convolution.warm_dynamic_short_convolution_kernels(
+        torch.device("cpu"), torch.bfloat16, torch.float32, torch.bfloat16, 64, 2, 4
+    )
+    assert seen == [
+        ("static", torch.float32, torch.bfloat16, True),
+        "static backward",
+        ("static", torch.float32, torch.bfloat16, False),
+        "static backward",
+        ("dynamic", torch.bfloat16, torch.float32, True),
+        "dynamic backward",
+        ("dynamic", torch.bfloat16, torch.float32, False),
+        "dynamic backward",
+    ]
 
 
 if __name__ == "__main__":
