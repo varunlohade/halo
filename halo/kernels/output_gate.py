@@ -8,10 +8,9 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.libdevice import exp
 
 from halo.env import env_flag
-from halo.kernels.elementwise_rows import as_rows, resolve_row_launch
+from halo.kernels.elementwise_rows import as_rows, resolve_row_launch, torch_sigmoid
 
 _FUSED_OUTPUT_GATE_ENABLED = env_flag("HALO_FUSED_OUTPUT_GATE", True)
 
@@ -32,12 +31,6 @@ def output_gate_closed_form(
     ``g * s`` and ``(g * a) * (1 - s) * s`` with ``s = sigmoid(z)``."""
     gate = torch.sigmoid(logits)
     return grad_out * gate, grad_out * attn_output * (1 - gate) * gate
-
-
-@triton.jit
-def _gate(logits):
-    # Torch's sigmoid: libdevice's exp and a correctly rounded division, where ``tl.sigmoid`` approximates both.
-    return tl.div_rn(1.0, 1.0 + exp(-logits))
 
 
 # ``n_rows`` changes every step; specialized, each class of it would compile its own binary.
@@ -61,7 +54,7 @@ def _output_gate_fwd_kernel(
         row = row0 + r
         mask = col_mask & (row < n_rows)
         attn = tl.load(attn_ptr + row * stride_attn + cols, mask=mask).to(tl.float32)
-        gate = _gate(tl.load(logits_ptr + row * stride_logits + cols, mask=mask).to(tl.float32))
+        gate = torch_sigmoid(tl.load(logits_ptr + row * stride_logits + cols, mask=mask).to(tl.float32))
         tl.store(out_ptr + row * width + cols, (attn * gate).to(out_ptr.dtype.element_ty), mask=mask)
 
 
@@ -88,7 +81,7 @@ def _output_gate_bwd_kernel(
         row = row0 + r
         mask = col_mask & (row < n_rows)
         out_cols = row * width + cols
-        gate = _gate(tl.load(logits_ptr + row * stride_logits + cols, mask=mask).to(tl.float32))
+        gate = torch_sigmoid(tl.load(logits_ptr + row * stride_logits + cols, mask=mask).to(tl.float32))
         dout = tl.load(dout_ptr + out_cols, mask=mask).to(tl.float32)
         if ATTN_GRAD:
             tl.store(dattn_ptr + out_cols, (dout * gate).to(dattn_ptr.dtype.element_ty), mask=mask)

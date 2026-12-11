@@ -7,9 +7,9 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.libdevice import exp
 
 from halo.env import env_flag
+from halo.kernels.elementwise_rows import torch_sigmoid
 
 _FUSED_ATTENTION_SINK_ENABLED = env_flag("HALO_FUSED_ATTENTION_SINK", True)
 # Tokens of one head per program.
@@ -34,12 +34,6 @@ def attention_sink_closed_form(
     share = torch.sigmoid(lse - sinks.squeeze(-1))
     d_lse = (grad_out * attended).sum(-1) * (1 - share) * share
     return grad_out * share.unsqueeze(-1), d_lse, -d_lse.unsqueeze(-1)
-
-
-@triton.jit
-def _share(logits):
-    # Torch's sigmoid: libdevice's exp and a correctly rounded division, where ``tl.sigmoid`` approximates both.
-    return tl.div_rn(1.0, 1.0 + exp(-logits))
 
 
 # The token count and the strides it sets change every step; specialized, each class of them would compile its own
@@ -90,7 +84,7 @@ def _sink_fwd_kernel(
     sink = tl.load(
         sinks_ptr + batch * stride_sinks_b + head * stride_sinks_h + tokens * stride_sinks_t, mask=token_mask
     )
-    share = _share(lse - sink.to(tl.float32))
+    share = torch_sigmoid(lse - sink.to(tl.float32))
     x_offsets = batch * stride_x_b + head * stride_x_h + tokens[:, None] * stride_x_t + cols[None, :]
     out = tl.load(x_ptr + x_offsets, mask=mask).to(tl.float32) * share[:, None]
     out_offsets = ((batch * n_tokens + tokens[:, None]) * n_heads + head) * width + cols[None, :]
@@ -131,7 +125,7 @@ def _sink_bwd_kernel(
     sink = tl.load(
         sinks_ptr + batch * stride_sinks_b + head * stride_sinks_h + tokens * stride_sinks_t, mask=token_mask
     )
-    share = _share(lse - sink.to(tl.float32))
+    share = torch_sigmoid(lse - sink.to(tl.float32))
     dout_offsets = ((batch * n_tokens + tokens[:, None]) * n_heads + head) * width + cols[None, :]
     # Zero past the row, so the sum over a head vector reads its own columns alone.
     dout = tl.load(dout_ptr + dout_offsets, mask=mask, other=0.0).to(tl.float32)
