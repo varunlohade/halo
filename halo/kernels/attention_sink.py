@@ -7,6 +7,7 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra.libdevice import exp
 
 from halo.env import env_flag
 
@@ -20,26 +21,25 @@ def fused_attention_sink_enabled() -> bool:
     return _FUSED_ATTENTION_SINK_ENABLED
 
 
-def attention_sink_eager(attended: torch.Tensor, lse: torch.Tensor, sinks: torch.Tensor) -> torch.Tensor:
-    """``[B, H, T, D]`` ``attended`` scaled in fp32 by ``sigmoid(lse - sinks)``, as contiguous ``[B, T, H, D]`` at its
-    own dtype; fp32 ``lse`` ``[B, H, T]``, ``sinks`` ``[B, H, T, 1]``."""
-    share = torch.sigmoid(lse - sinks.squeeze(-1).float())
-    scaled = (attended.float() * share.unsqueeze(-1)).to(attended.dtype)
-    return scaled.transpose(1, 2).contiguous()
-
-
 def attention_sink_closed_form(
     attended: torch.Tensor, lse: torch.Tensor, sinks: torch.Tensor, grad_out: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """The backward in torch, term for term as the kernel computes it, for the CPU tests: ``(d_attended, d_lse,
     d_sinks)``.
 
-    With ``s = sigmoid(lse - sink)`` and ``g`` the gradient: ``d_attended = g * s``, ``d_lse = (g . attended) * (1 - s)
-    * s`` and ``d_sink = -d_lse``. An ``lse`` of -inf gives ``s = 0``, so three finite zeros."""
+    With ``s = sigmoid(lse - sink)`` and ``g`` the gradient: ``d_attended = g * s``,
+    ``d_lse = (g . attended) * (1 - s) * s`` and ``d_sink = -d_lse``. An ``lse`` of -inf gives ``s = 0``, so three
+    finite zeros."""
     grad_out = grad_out.transpose(1, 2)
     share = torch.sigmoid(lse - sinks.squeeze(-1))
-    d_lse = (grad_out * attended).sum(-1) * ((1 - share) * share)
+    d_lse = (grad_out * attended).sum(-1) * (1 - share) * share
     return grad_out * share.unsqueeze(-1), d_lse, -d_lse.unsqueeze(-1)
+
+
+@triton.jit
+def _share(logits):
+    # Torch's sigmoid: libdevice's exp and a correctly rounded division, where ``tl.sigmoid`` approximates both.
+    return tl.div_rn(1.0, 1.0 + exp(-logits))
 
 
 # The token count and the strides it sets change every step; specialized, each class of them would compile its own
@@ -90,7 +90,7 @@ def _sink_fwd_kernel(
     sink = tl.load(
         sinks_ptr + batch * stride_sinks_b + head * stride_sinks_h + tokens * stride_sinks_t, mask=token_mask
     )
-    share = tl.sigmoid(lse - sink.to(tl.float32))
+    share = _share(lse - sink.to(tl.float32))
     x_offsets = batch * stride_x_b + head * stride_x_h + tokens[:, None] * stride_x_t + cols[None, :]
     out = tl.load(x_ptr + x_offsets, mask=mask).to(tl.float32) * share[:, None]
     out_offsets = ((batch * n_tokens + tokens[:, None]) * n_heads + head) * width + cols[None, :]
@@ -131,13 +131,14 @@ def _sink_bwd_kernel(
     sink = tl.load(
         sinks_ptr + batch * stride_sinks_b + head * stride_sinks_h + tokens * stride_sinks_t, mask=token_mask
     )
-    share = tl.sigmoid(lse - sink.to(tl.float32))
+    share = _share(lse - sink.to(tl.float32))
     dout_offsets = ((batch * n_tokens + tokens[:, None]) * n_heads + head) * width + cols[None, :]
     # Zero past the row, so the sum over a head vector reads its own columns alone.
     dout = tl.load(dout_ptr + dout_offsets, mask=mask, other=0.0).to(tl.float32)
     x_offsets = batch * stride_x_b + head * stride_x_h + tokens[:, None] * stride_x_t + cols[None, :]
     x = tl.load(x_ptr + x_offsets, mask=mask, other=0.0).to(tl.float32)
-    dlse = tl.sum(dout * x, 1) * ((1.0 - share) * share)
+    # Torch's ``sigmoid_backward``, its multiplications in its order.
+    dlse = tl.sum(dout * x, 1) * (1.0 - share) * share
     cells = (batch * n_heads + head) * n_tokens + tokens
     # A ``None`` gradient is a constant the compile drops.
     if dx_ptr is not None:
@@ -185,7 +186,8 @@ class _FusedAttentionSink(torch.autograd.Function):
 
 
 def fused_attention_sink(attended: torch.Tensor, lse: torch.Tensor, sinks: torch.Tensor) -> torch.Tensor:
-    """:func:`attention_sink_eager` on the kernel pair. Any strides but a head vector's, whose columns are adjacent."""
+    """``inkling2_relative_flex``'s ``attention_sink_eager`` on the kernel pair. Any strides but a head vector's, whose
+    columns are adjacent."""
     batch, heads, tokens, _ = attended.shape
     if lse.shape != (batch, heads, tokens) or sinks.shape != (batch, heads, tokens, 1):
         raise ValueError(
