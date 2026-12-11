@@ -1,8 +1,8 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
 gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
 stop at the start of each packed document, the block and message attention residuals as plain matmuls, and on CUDA
-the attention residuals, the softcapped SwiGLU, Mini's message gate, the attention L2 clips and the short convolutions
-on Triton kernel pairs."""
+the attention residuals, the softcapped SwiGLU, Mini's message gate, the attention L2 clips, the short convolutions and
+the attention sinks on Triton kernel pairs."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
+from halo.kernels.attention_sink import fused_attention_sink_enabled, warm_attention_sink_kernels
 from halo.kernels.block_residual import (
     fused_block_residual,
     fused_block_residual_enabled,
@@ -39,7 +40,7 @@ from halo.kernels.softcapped_glu import (
     fused_softcapped_silu_mul,
     warm_softcapped_glu_kernels,
 )
-from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
+from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, attention_sink_layouts
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -698,6 +699,16 @@ def warm_short_convolutions(model: nn.Module) -> None:
             warm_dynamic_short_convolution_kernels(device, hidden_dtype, *layout)
 
 
+def warm_attention_sinks(model: nn.Module) -> None:
+    """Compile the attention sink kernel pair each bf16 CUDA attention layer of ``model`` on ``inkling2_relative_flex``
+    runs, so no step compiles one. Rank-local, no collective; a no-op with the knob off."""
+    if not fused_attention_sink_enabled() or not torch.cuda.is_available():
+        return
+    for device, dtype, *layout in sorted(attention_sink_layouts(model), key=str):
+        if device.type == "cuda" and dtype == torch.bfloat16:
+            warm_attention_sink_kernels(device, dtype, *layout)
+
+
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once, and the load-time warm-ups of their kernels."""
     register_kernel_warmup(warm_softcapped_glu)
@@ -705,6 +716,7 @@ def apply_inkling2_patches() -> None:
     register_kernel_warmup(warm_message_gates)
     register_kernel_warmup(warm_l2_clips)
     register_kernel_warmup(warm_short_convolutions)
+    register_kernel_warmup(warm_attention_sinks)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate

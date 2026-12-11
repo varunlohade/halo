@@ -15,6 +15,8 @@ from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_bloc
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from halo.kernels.attention_sink import attention_sink_eager, fused_attention_sink, fused_attention_sink_enabled
+
 logger = logging.getLogger(__name__)
 
 INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
@@ -134,6 +136,17 @@ def inkling2_relative_flex_mask(batch_size: int, q_length: int, kv_length: int, 
     return mask(batch_size=batch_size, q_length=q_length, kv_length=kv_length, **kwargs)
 
 
+def _takes_fused_sink(out: torch.Tensor) -> bool:
+    """A bf16 CUDA output with the knob on. Under autocast the sinks arrive at autocast's dtype, not ``sink_proj``'s the
+    load-time warm-up compiles for, and the step would compile."""
+    return (
+        out.is_cuda
+        and out.dtype == torch.bfloat16
+        and fused_attention_sink_enabled()
+        and not torch.is_autocast_enabled(out.device.type)
+    )
+
+
 def inkling2_relative_flex_attention(
     module: torch.nn.Module,
     query: torch.Tensor,
@@ -226,12 +239,11 @@ def inkling2_relative_flex_attention(
             )
             outputs.append(out)
             normalizers.append(aux.lse)
-    out = torch.cat(outputs)[:, :, :length]
-    lse = torch.cat(normalizers)[:, :, :length]
+    # A cat of one row would copy it.
+    out, lse = (parts[0] if batch == 1 else torch.cat(parts) for parts in (outputs, normalizers))
+    apply_sinks = fused_attention_sink if _takes_fused_sink(out) else attention_sink_eager
     # A query with no key in reach has lse -inf, so a zero share: it attends to the sink alone, as on the eager path.
-    sink_share = torch.sigmoid(lse - sinks.squeeze(-1).float())
-    out = (out.float() * sink_share.unsqueeze(-1)).to(query.dtype)
-    return out.transpose(1, 2).contiguous(), None
+    return apply_sinks(out[:, :, :length], lse[:, :, :length], sinks), None
 
 
 def register_inkling2_relative_flex() -> str:
@@ -243,6 +255,21 @@ def register_inkling2_relative_flex() -> str:
             "block-sparse FlexAttention."
         )
     return INKLING2_RELATIVE_FLEX
+
+
+def attention_sink_layouts(model: torch.nn.Module) -> set[tuple[torch.device, torch.dtype, torch.dtype, int, int]]:
+    """``(device, query dtype, sink dtype, heads, head dim)`` of each attention layer of ``model`` on this kernel."""
+    return {
+        (
+            module.q_proj.linear.weight.device,
+            module.q_proj.linear.weight.dtype,
+            module.sink_proj.weight.dtype,
+            module.num_heads,
+            module.head_dim,
+        )
+        for module in model.modules()
+        if isinstance(module, _ATTENTION_CLASSES) and module.config._attn_implementation == INKLING2_RELATIVE_FLEX
+    }
 
 
 def _warmup_calls(model: torch.nn.Module) -> set[_WarmupCall]:
