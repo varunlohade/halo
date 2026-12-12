@@ -6,7 +6,7 @@ from collections.abc import Callable
 from typing import Any
 
 import torch
-from datasets import Dataset, Features
+from datasets import Dataset, Features, List, Value
 from jinja2 import TemplateError
 from PIL import UnidentifiedImageError
 from PIL.Image import DecompressionBombError
@@ -25,10 +25,10 @@ from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_med
 from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
 from halo.data.pipeline.text_rows import (
-    batch_encodes_text,
     build_chat_row_processor,
     build_text_batch_processor,
     build_text_row_processor,
+    supports_batch_text_encoding,
     text_render_kwargs,
 )
 from halo.data.pipeline.vlm_rows import build_vlm_history
@@ -132,11 +132,11 @@ def _drop_rejected_rows(
         desc=f"filtering {split_name}",
         num_proc=resolve_map_num_proc(config.num_proc),
     )
-    _check_kept_rows(original_len, len(tokenized), config, split_name, stage=stage, cause=cause, context=context)
+    _reject_emptied_split(original_len, len(tokenized), config, split_name, stage=stage, cause=cause, context=context)
     return tokenized
 
 
-def _check_kept_rows(
+def _reject_emptied_split(
     original_len: int,
     filtered_len: int,
     config: PreprocessingConfig,
@@ -255,7 +255,7 @@ def tokenize_dataset(
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
 
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
-    if config.mode == "text" and config.tokenizer_backend == "hf" and batch_encodes_text(tokenizer):
+    if config.mode == "text" and config.tokenizer_backend == "hf" and supports_batch_text_encoding(tokenizer):
         tokenized = _tokenize_text_in_process(dataset, tokenizer, config, split_name)
     else:
         tokenized = coordinated_map(
@@ -291,7 +291,11 @@ def _tokenize_text_in_process(
     drops."""
     original_len = len(dataset)
     cpus = resolve_map_num_proc(config.num_proc)
-    threads = min(TEXT_THREADS_PER_WORKER, cpus)
+    workers = max(1, cpus // TEXT_THREADS_PER_WORKER)
+    threads = -(-cpus // workers)
+    ids = List(Value("int64"))
+    # Pinned, so a worker whose rows were all rejected types its empty shard like the others.
+    features = Features({"input_ids": ids, **({} if config.pack_sequences else {"attention_mask": ids})})
     tokenized = coordinated_map(
         dataset,
         build_text_batch_processor(
@@ -304,12 +308,13 @@ def _tokenize_text_in_process(
             attention_mask=not config.pack_sequences,
         ),
         desc=f"tokenizing {split_name}",
-        num_proc=max(1, cpus // threads),
+        num_proc=workers,
         batched=True,
+        features=features,
         batch_size=TEXT_BATCH_ROWS,
         remove_columns=list(dataset.column_names),
     )
-    _check_kept_rows(
+    _reject_emptied_split(
         original_len,
         len(tokenized),
         config,

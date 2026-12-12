@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import numpy as np
-from transformers import PreTrainedTokenizer
+from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
 
 from halo.data.chat_render import (
     render_chat_template,
@@ -25,6 +25,9 @@ from halo.data.pipeline.rejected_rows import build_rejection_row
 from halo.data.token_alignment import ALIGNED_ROW_COLUMNS, tokenize_aligned_training_conversation
 from halo.models.introspection.context_window import is_bounded_length
 
+# Documents per encode call a thread takes: small enough to spread a batch over every thread, large enough that the
+# call's own overhead stays small.
+TEXT_ENCODE_CHUNK_ROWS = 256
 _TEXT_RENDER_KNOBS = (
     "conversation_field",
     "system_prompt",
@@ -199,6 +202,16 @@ def build_chat_row_processor(
     return process_row
 
 
+def finish_text_ids(ids: list[int], max_length: int, eos_id: int | None, add_eos: bool, truncate: bool) -> list[int]:
+    """A document's ids with its trailing EOS, cut to ``max_length`` under ``truncate`` with the last slot kept for
+    EOS, so an at/over-max_length document keeps it."""
+    if truncate:
+        cap = max_length - 1 if add_eos else max_length
+        if len(ids) > cap:
+            ids = ids[:cap]
+    return ids + [eos_id] if add_eos else ids
+
+
 def build_text_row_processor(
     tokenizer: PreTrainedTokenizer,
     max_length: int,
@@ -216,33 +229,24 @@ def build_text_row_processor(
         if not isinstance(text, str) or not text:
             return build_rejection_row()
         ids = tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]
-        add_eos = append_eos and eos_id is not None
-        # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
-        if truncate:
-            cap = max_length - 1 if add_eos else max_length
-            if len(ids) > cap:
-                ids = ids[:cap]
-        if add_eos:
-            ids = ids + [eos_id]
+        ids = finish_text_ids(ids, max_length, eos_id, append_eos and eos_id is not None, truncate)
         return {"input_ids": ids, "attention_mask": [1] * len(ids)}
 
     return process_row
 
 
-# Documents per encode call a thread takes: small enough to spread a batch over every thread, large enough that the
-# call's own overhead stays small.
-TEXT_ENCODE_CHUNK_ROWS = 256
-
-
-def batch_encodes_text(tokenizer: Any) -> bool:
-    """A tokenizer whose own ``__call__`` encodes through a ``tokenizers`` backend with no truncation or padding set,
-    so the backend's ``encode_batch_fast`` returns the ids that call does: a fast HF tokenizer, not a proxy that
-    swaps the encoder (``type`` is read, as a proxy reports the wrapped class)."""
+def supports_batch_text_encoding(tokenizer: Any) -> bool:
+    """A fast HF tokenizer whose call encodes as :class:`PreTrainedTokenizerFast` does, through a backend with no
+    truncation or padding set, so the backend's ``encode_batch_fast`` returns the ids that call does. ``type`` is read,
+    as a proxy that swaps the encoder reports the wrapped class, and a subclass that overrides the call or its
+    ``_encode_plus`` (CodeLlama's infill split) is refused."""
+    cls = type(tokenizer)
     backend = getattr(tokenizer, "backend_tokenizer", None)
     return (
-        type(tokenizer).__module__.startswith("transformers.")
+        issubclass(cls, PreTrainedTokenizerFast)
+        and cls.__call__ is PreTrainedTokenizerFast.__call__
+        and cls._encode_plus is PreTrainedTokenizerFast._encode_plus
         and backend is not None
-        and hasattr(backend, "encode_batch_fast")
         and backend.truncation is None
         and backend.padding is None
     )
@@ -257,31 +261,26 @@ def build_text_batch_processor(
     truncate: bool = True,
     attention_mask: bool = True,
 ) -> Callable[[dict[str, list]], dict[str, list]]:
-    """Batched :func:`build_text_row_processor` for a tokenizer :func:`batch_encodes_text` takes: it drops the rows the
-    row processor rejects (no ``str`` text, or an empty one) instead of returning rejection rows, and encodes the rest
-    with the backend's ``encode_batch_fast`` on ``threads`` threads in this process. The encoder releases the GIL, so
-    the threads run in parallel without ``TOKENIZERS_PARALLELISM``, and without the per-worker process and tokenizer
-    copy a ``num_proc`` map pays. ``attention_mask=False`` leaves out the all-ones mask packing drops."""
+    """Batched :func:`build_text_row_processor` for a tokenizer :func:`supports_batch_text_encoding` takes: it drops
+    the rows the row processor rejects instead of returning rejection rows, and encodes the rest with the backend's
+    ``encode_batch_fast`` on ``threads`` threads. The encoder releases the GIL, so the threads run in parallel without
+    ``TOKENIZERS_PARALLELISM``. ``attention_mask=False`` leaves out the all-ones mask packing drops."""
     eos_id = tokenizer.eos_token_id
     add_eos = append_eos and eos_id is not None
-    cap = max_length - 1 if add_eos else max_length
-    backend = tokenizer.backend_tokenizer
-
-    def encode(texts: list[str]) -> list[list[int]]:
-        return [encoding.ids for encoding in backend.encode_batch_fast(texts, add_special_tokens=False)]
 
     def process_batch(batch: dict[str, list]) -> dict[str, list]:
-        texts = [text for text in batch[text_field] if isinstance(text, str) and text]
+        backend = tokenizer.backend_tokenizer
+        # The call sets it from the tokenizer on every encode; a worker's unpickled backend has lost it.
+        backend.encode_special_tokens = tokenizer.split_special_tokens
+
+        def encode(texts: list[str]) -> list[list[int]]:
+            return [encoding.ids for encoding in backend.encode_batch_fast(texts, add_special_tokens=False)]
+
+        texts = [text for text in batch.get(text_field) or () if isinstance(text, str) and text]
         chunks = [texts[i : i + TEXT_ENCODE_CHUNK_ROWS] for i in range(0, len(texts), TEXT_ENCODE_CHUNK_ROWS)]
         with ThreadPoolExecutor(max(1, min(threads, len(chunks)))) as pool:
-            rows = [ids for part in pool.map(encode, chunks) for ids in part]
-        if truncate:
-            rows = [ids[:cap] for ids in rows]
-        if add_eos:
-            for ids in rows:
-                ids.append(eos_id)
-        else:  # a text the encoder maps to no ids is a rejected row, as is_valid_example rejects it
-            rows = [ids for ids in rows if ids]
+            encoded = [ids for part in pool.map(encode, chunks) for ids in part]
+        rows = [ids for ids in (finish_text_ids(ids, max_length, eos_id, add_eos, truncate) for ids in encoded) if ids]
         out = {"input_ids": rows}
         if attention_mask:
             out["attention_mask"] = [[1] * len(ids) for ids in rows]
