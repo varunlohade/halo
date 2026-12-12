@@ -66,6 +66,11 @@ _VLM_ROW_DATA_ERRORS = (
 
 # Rows the fully-masked-labels refusal probes at each end of a baked split.
 _LABEL_PROBE_ROWS = 64
+# Rows per batch of the text map: each batch is spread over a worker's threads in chunks.
+TEXT_BATCH_ROWS = 4096
+# Encoder threads per map worker: each worker turns its ids into Python lists under its own GIL, so a few workers of a
+# few threads keep every CPU busy where one process of ``num_proc`` threads waits on one GIL.
+TEXT_THREADS_PER_WORKER = 4
 
 
 def _completion_only_labels(
@@ -277,32 +282,31 @@ def tokenize_dataset(
     return tokenized
 
 
-# Rows per batch of the in-process text map: each batch is spread over the threads in chunks.
-_TEXT_BATCH_ROWS = 16384
-
-
 def _tokenize_text_in_process(
     dataset: Dataset, tokenizer: PreTrainedTokenizer, config: PreprocessingConfig, split_name: str
 ) -> Dataset:
-    """Raw text on a fast HF tokenizer: one in-process batched map that encodes on ``num_proc`` threads and drops the
-    rejected rows itself, the same ids, order and rejections as the row map and its filter, in one pass. A packed bake
-    leaves out the attention mask its packing drops."""
+    """Raw text on a fast HF tokenizer: a batched map whose ``num_proc`` CPUs are split into workers of
+    :data:`TEXT_THREADS_PER_WORKER` encoder threads, which drops the rejected rows itself: the same ids, order and
+    rejections as the row map and its filter, in one pass. A packed bake leaves out the attention mask its packing
+    drops."""
     original_len = len(dataset)
+    cpus = resolve_map_num_proc(config.num_proc)
+    threads = min(TEXT_THREADS_PER_WORKER, cpus)
     tokenized = coordinated_map(
         dataset,
         build_text_batch_processor(
             tokenizer=tokenizer,
             max_length=config.max_length,
-            threads=resolve_map_num_proc(config.num_proc),
+            threads=threads,
             text_field=config.text_field,
             append_eos=config.append_eos,
             truncate=not config.pack_sequences,
             attention_mask=not config.pack_sequences,
         ),
         desc=f"tokenizing {split_name}",
-        num_proc=1,
+        num_proc=max(1, cpus // threads),
         batched=True,
-        batch_size=_TEXT_BATCH_ROWS,
+        batch_size=TEXT_BATCH_ROWS,
         remove_columns=list(dataset.column_names),
     )
     _check_kept_rows(
