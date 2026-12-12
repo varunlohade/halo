@@ -7,6 +7,7 @@ from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 from transformers import PreTrainedTokenizerFast
 
 from halo.data.pipeline import text_rows
+from halo.data.pipeline.rejected_rows import is_valid_example
 from halo.data.pipeline.text_rows import batch_encodes_text, build_text_batch_processor, build_text_row_processor
 from halo.data.preprocessed import tokenization
 from halo.data.preprocessed.metadata import PreprocessingConfig
@@ -42,7 +43,9 @@ def test_the_batch_processor_gives_the_row_processors_ids_and_rejections(monkeyp
     tokenizer = _byte_level_tokenizer()
     assert batch_encodes_text(tokenizer)
     row = build_text_row_processor(tokenizer, max_length=24, append_eos=append_eos, truncate=truncate)
-    expected = [out for out in (row({"text": text}) for text in TEXTS) if out["input_ids"]]
+    # The row path returns a rejection row the bake's filter then drops.
+    expected = [out for out in (row({"text": text}) for text in TEXTS) if is_valid_example(out)]
+    assert len(expected) == len(TEXTS) - 3  # "", None and 7; whitespace is text
     batch = build_text_batch_processor(
         tokenizer, max_length=24, threads=threads, append_eos=append_eos, truncate=truncate
     )({"text": TEXTS})
@@ -78,7 +81,7 @@ def test_tokenize_dataset_takes_the_in_process_path_with_the_row_paths_rows(monk
         patched.setattr(tokenization, "batch_encodes_text", lambda _tokenizer: False)
         slow = tokenize_dataset(dataset, tokenizer, config)
     row = build_text_row_processor(tokenizer, max_length=24, truncate=not pack)
-    expected = [out["input_ids"] for out in (row({"text": text}) for text in dataset["text"]) if out["input_ids"]]
+    expected = [out["input_ids"] for out in (row({"text": text}) for text in dataset["text"]) if is_valid_example(out)]
     assert fast["input_ids"] == expected == slow["input_ids"]
     assert ("attention_mask" in fast.column_names) is not pack
     assert "attention_mask" in slow.column_names
