@@ -280,6 +280,8 @@ def build_text_batch_processor(
         if add_eos:
             for ids in rows:
                 ids.append(eos_id)
+        else:  # a text the encoder maps to no ids is a rejected row, as is_valid_example rejects it
+            rows = [ids for ids in rows if ids]
         out = {"input_ids": rows}
         if attention_mask:
             out["attention_mask"] = [[1] * len(ids) for ids in rows]

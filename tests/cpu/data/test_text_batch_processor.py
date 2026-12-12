@@ -3,7 +3,7 @@ rejections, and ``tokenize_dataset`` takes it only for a fast HF tokenizer under
 
 import pytest
 from datasets import Dataset
-from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+from tokenizers import Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
 from transformers import PreTrainedTokenizerFast
 
 from halo.data.pipeline import text_rows
@@ -55,6 +55,16 @@ def test_the_batch_processor_gives_the_row_processors_ids_and_rejections(monkeyp
     assert tokenizer.eos_token_id in batch["input_ids"][3]
     no_mask = build_text_batch_processor(tokenizer, max_length=24, threads=threads, attention_mask=False)
     assert set(no_mask({"text": TEXTS})) == {"input_ids"}
+
+
+def test_a_text_that_encodes_to_no_ids_is_rejected_as_the_row_path_rejects_it():
+    tokenizer = _byte_level_tokenizer()
+    tokenizer.backend_tokenizer.normalizer = normalizers.Replace("~", "")  # "~~" encodes to nothing
+    texts = ["~~", "x"]
+    row = build_text_row_processor(tokenizer, max_length=24, append_eos=False)
+    expected = [out["input_ids"] for out in (row({"text": text}) for text in texts) if is_valid_example(out)]
+    batch = build_text_batch_processor(tokenizer, max_length=24, threads=2, append_eos=False)({"text": texts})
+    assert batch["input_ids"] == expected and len(expected) == 1
 
 
 def test_a_tokenizer_whose_call_the_backend_does_not_reproduce_keeps_the_row_path():
