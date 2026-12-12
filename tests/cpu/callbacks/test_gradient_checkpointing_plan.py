@@ -1057,8 +1057,8 @@ def test_sft_hands_the_plan_the_rows_its_collator_builds(tmp_path, yaml_body, pr
 
 
 def test_sft_counts_rows_that_all_fill_max_length_as_uniform(tmp_path):
-    """Rows chunked to the context length carry batch x max_length tokens every micro-batch, as packed rows do."""
-    full = Dataset.from_dict({"input_ids": [[1] * SEQ, [2] * (SEQ + 3)]})
+    """Rows chunked to exactly the context length carry batch x max_length tokens every micro-batch, as packed rows do."""
+    full = Dataset.from_dict({"input_ids": [[1] * SEQ, [2] * SEQ]})
     captured = _sft_main_rows(tmp_path, "", preprocessed_packed=False, train_rows=full)
     assert captured == {"packed_rows": True, "multimodal_rows": False}
     short = Dataset.from_dict({"input_ids": [[1] * SEQ, [2] * (SEQ - 1)]})
@@ -1069,7 +1069,8 @@ def test_fills_every_row_reads_the_arrow_lengths():
     module = load_script_module("scripts/training/sft.py", "halo_test_sft_fills_every_row")
     config = SimpleNamespace(max_length=4)
     rows = Dataset.from_dict
-    assert module._fills_every_row(rows({"input_ids": [[1] * 4, [1] * 9]}), config)
+    assert module._fills_every_row(rows({"input_ids": [[1] * 4, [2] * 4]}), config)
+    assert not module._fills_every_row(rows({"input_ids": [[1] * 4, [1] * 9]}), config)  # a longer row
     assert not module._fills_every_row(rows({"input_ids": [[1] * 4, [1] * 3]}), config)
     assert not module._fills_every_row(rows({"input_ids": []}), config)
     assert not module._fills_every_row(rows({"prompt": ["a"]}), config)
