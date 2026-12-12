@@ -972,7 +972,9 @@ class _Stop(Exception):
 _TURNS = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
 
 
-def _sft_main_rows(tmp_path, yaml_body: str, *, preprocessed_packed: bool | None = None, vlm: bool = False) -> dict:
+def _sft_main_rows(
+    tmp_path, yaml_body: str, *, preprocessed_packed: bool | None = None, vlm: bool = False, train_rows=None
+) -> dict:
     """The rows ``sft.py:main()`` hands the callback builder; ``preprocessed_packed=None`` keeps the dataset raw."""
     module = load_script_module("scripts/training/sft.py", "halo_test_sft_checkpointing_plan")
     config_file = tmp_path / "config.yaml"
@@ -1008,7 +1010,7 @@ def _sft_main_rows(tmp_path, yaml_body: str, *, preprocessed_packed: bool | None
             "log_script_dataset_examples",
         )
     }
-    data = (dataset["train"], dataset["test"], None, mock.Mock())
+    data = (train_rows if train_rows is not None else dataset["train"], dataset["test"], None, mock.Mock())
     with (
         mock.patch.multiple(module, **no_op),
         mock.patch.object(module, "probe_checkpoint", return_value=(Qwen3Config(), vlm)),
@@ -1052,6 +1054,29 @@ def _sft_main_rows(tmp_path, yaml_body: str, *, preprocessed_packed: bool | None
 def test_sft_hands_the_plan_the_rows_its_collator_builds(tmp_path, yaml_body, preprocessed_packed, vlm, packed_rows):
     captured = _sft_main_rows(tmp_path, yaml_body, preprocessed_packed=preprocessed_packed, vlm=vlm)
     assert captured == {"packed_rows": packed_rows, "multimodal_rows": vlm}
+
+
+def test_sft_counts_rows_that_all_fill_max_length_as_uniform(tmp_path):
+    """Rows chunked to the context length carry batch x max_length tokens every micro-batch, as packed rows do."""
+    full = Dataset.from_dict({"input_ids": [[1] * SEQ, [2] * (SEQ + 3)]})
+    captured = _sft_main_rows(tmp_path, "", preprocessed_packed=False, train_rows=full)
+    assert captured == {"packed_rows": True, "multimodal_rows": False}
+    short = Dataset.from_dict({"input_ids": [[1] * SEQ, [2] * (SEQ - 1)]})
+    assert _sft_main_rows(tmp_path, "", preprocessed_packed=False, train_rows=short)["packed_rows"] is False
+
+
+def test_fills_every_row_reads_the_arrow_lengths():
+    module = load_script_module("scripts/training/sft.py", "halo_test_sft_fills_every_row")
+    config = SimpleNamespace(max_length=4)
+    rows = Dataset.from_dict
+    assert module._fills_every_row(rows({"input_ids": [[1] * 4, [1] * 9]}), config)
+    assert not module._fills_every_row(rows({"input_ids": [[1] * 4, [1] * 3]}), config)
+    assert not module._fills_every_row(rows({"input_ids": []}), config)
+    assert not module._fills_every_row(rows({"prompt": ["a"]}), config)
+    assert not module._fills_every_row(rows({"input_ids": [[1] * 4]}), SimpleNamespace(max_length=None))
+    # A selection keeps the whole table: a shorter unselected row still refuses, never the other way round.
+    mixed = rows({"input_ids": [[1] * 4, [1] * 2]}).select([0])
+    assert not module._fills_every_row(mixed, config)
 
 
 if __name__ == "__main__":
