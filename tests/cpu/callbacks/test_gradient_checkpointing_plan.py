@@ -29,10 +29,10 @@ from halo.callbacks.gradient_checkpointing_plan import (
     build_gradient_checkpointing_plan_callback,
     build_plan_context,
     build_plan_fingerprint,
-    plans_by_default,
     restore_recompute_floor,
     save_gradient_checkpointing_plan,
     step_memory_across_ranks,
+    uses_gradient_checkpointing_plan,
 )
 from halo.checkpoint.format import RUN_PLAN_FILE
 from halo.distributed.parallelism_config import ParallelismConfig
@@ -406,6 +406,7 @@ _CLEAN = PlanContext(
         {"auto_find_batch_size": True},
         {"packed_rows": False},
         {"multimodal_rows": True},
+        {"layer_passes": (1, 3, 1)},
     ],
 )
 def test_each_refusal_fires_alone(change):
@@ -725,7 +726,8 @@ def test_a_looped_record_floors_the_next_launch_one_layer_tighter():
     record = GradientCheckpointingPlan(
         every_n_layers=PER_LAYER_POLICY, fingerprint=FINGERPRINT, checkpointed_layers=policies[5]
     )
-    assert recompute_floor_index(record, FINGERPRINT, 24, MINI_PASSES) == 6
+    # Three candidates per unfinished run, so a relaunch after an OOM frees more than one layer call.
+    assert recompute_floor_index(record, FINGERPRINT, 24, MINI_PASSES) == 8
     assert recompute_floor_index(dataclasses.replace(record, finished=True), FINGERPRINT, 24, MINI_PASSES) == 0
     assert (
         recompute_floor_index(
@@ -744,7 +746,11 @@ def test_a_looped_model_plans_by_default_where_the_plan_takes_its_run(tmp_path):
         SFTConfig, output_dir=str(tmp_path), bf16=False, use_cpu=True, gradient_checkpointing=True, max_length=SEQ
     )
     decide = functools.partial(
-        plans_by_default, parallelism_config=ParallelismConfig(), trainer_cls=_PlainTrainer, multimodal_rows=False
+        uses_gradient_checkpointing_plan,
+        "off",
+        parallelism_config=ParallelismConfig(),
+        trainer_cls=_PlainTrainer,
+        multimodal_rows=False,
     )
     looped = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"])
     with mock.patch.object(plan_callback.torch.cuda, "is_available", return_value=True):
@@ -754,7 +760,10 @@ def test_a_looped_model_plans_by_default_where_the_plan_takes_its_run(tmp_path):
         explicit = sft(packing=True, gradient_checkpointing_kwargs={"every_n_layers": 1})
         assert not decide(explicit, looped, packed_rows=True)
         assert not decide(sft(packing=True, gradient_checkpointing=False), looped, packed_rows=True)
+        with mock.patch.object(plan_callback, "get_global_world_size", return_value=2):
+            assert not decide(sft(packing=True), looped, packed_rows=True)  # one process only
     assert not decide(sft(packing=True), looped, packed_rows=True)  # no GPU
+    assert uses_gradient_checkpointing_plan("auto", None, None, None, None, packed_rows=False, multimodal_rows=False)
 
 
 def test_an_explicit_layer_set_moves_only_the_flags():

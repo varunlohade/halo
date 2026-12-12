@@ -16,7 +16,7 @@ from transformers.modeling_layers import GradientCheckpointingLayer
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
 from halo.models.introspection.unwrapping import base_transformers_model
 
-RUN_PLAN_VERSION = 1
+RUN_PLAN_VERSION = 2
 CHECKPOINTING_OFF = 0
 # A looped model's record: its policy is the explicit ``checkpointed_layers``, not an every_n_layers rule.
 PER_LAYER_POLICY = -1
@@ -25,8 +25,12 @@ PER_LAYER_POLICY = -1
 DENSE_BUDGET_FRACTION = 0.85
 EP_BUDGET_FRACTION = 0.75
 PLAN_OFF_REMEDY = (
-    "Set gradient_checkpointing_plan: off (with gradient_checkpointing_kwargs.every_n_layers for a fixed policy)"
+    "Set gradient_checkpointing_plan: off (with gradient_checkpointing_kwargs.every_n_layers for a fixed policy; a "
+    "looped model plans by default until every_n_layers is set)"
 )
+# A looped model's floor rises this many per-layer candidates per unfinished run: three unlooped layers, or three
+# looped ones (nine calls), so a relaunch after an OOM frees more than one layer call.
+LOOPED_FLOOR_STEP = 3
 
 
 @dataclass(frozen=True)
@@ -80,6 +84,11 @@ def refusal_reasons(ctx: PlanContext) -> list[str]:
     reasons = []
     if not ctx.gradient_checkpointing:
         reasons.append("gradient_checkpointing is off: there is no recompute to relax")
+    if ctx.layer_passes and len(ctx.layer_passes) != ctx.num_layers:
+        reasons.append(
+            f"the config gives passes for {len(ctx.layer_passes)} layers but the text decoder holds "
+            f"{ctx.num_layers}, so the passes cannot be matched to the layers"
+        )
     if ctx.num_layers == 0:
         reasons.append(
             "the text decoder layers are not GradientCheckpointingLayer (the model checkpoints at the model level), "
@@ -233,7 +242,7 @@ def recompute_floor_index(
                 f"{record.checkpointed_layers}, not one of the per-layer policies the plan chooses from for this "
                 "looped model."
             )
-        return min(looped.index(named) + 1, len(looped) - 1)
+        return min(looped.index(named) + LOOPED_FLOOR_STEP, len(looped) - 1)
     policies = candidate_policies(num_layers)
     if record.every_n_layers not in policies:
         raise ValueError(

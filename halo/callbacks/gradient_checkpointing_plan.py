@@ -416,7 +416,8 @@ def build_gradient_checkpointing_plan_callback(
     return GradientCheckpointingPlanCallback(context, total_device_bytes=total_device_bytes, floor_index=floor_index)
 
 
-def plans_by_default(
+def uses_gradient_checkpointing_plan(
+    requested: str,
     training_config,
     model,
     parallelism_config: ParallelismConfig,
@@ -425,10 +426,14 @@ def plans_by_default(
     packed_rows: bool,
     multimodal_rows: bool,
 ) -> bool:
-    """Whether a run left at ``gradient_checkpointing_plan: off`` plans anyway: a looped model (Inkling-2-Mini) on a
-    GPU whose run the plan takes. Its looped layers recompute once per pass, so full checkpointing costs it the most,
-    and the plan keeps the losses and gradients. An explicit ``every_n_layers`` keeps the configured policy."""
-    if not torch.cuda.is_available() or not is_looped(model.config):
+    """``auto`` plans (and raises on a run it refuses). ``off`` plans anyway on a looped model (Inkling-2-Mini) training
+    in one process on a GPU, when the plan takes its run: its looped layers recompute once per pass, so full
+    checkpointing costs it the most, and the plan keeps the losses and gradients. An explicit ``every_n_layers`` keeps
+    the configured policy. Multi-process looped runs (FSDP2, EP) keep ``off`` until a partial layer set is measured
+    there."""
+    if requested == "auto":
+        return True
+    if not torch.cuda.is_available() or get_global_world_size() != 1 or not is_looped(model.config):
         return False
     context = build_plan_context(
         training_config,

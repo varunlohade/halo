@@ -285,7 +285,7 @@ class CommonScriptArguments(TorchProfilerArguments, CheckpointArguments, ModelLo
             "SFT rows only; refused under PP, torch_compile, auto_find_batch_size, RL rollouts, multimodal rows, "
             "activation offload, an explicit every_n_layers, model-level checkpointing or gradient_checkpointing "
             "off. "
-            "A looped model (Inkling-2-Mini) plans under off too whenever the plan takes its run, pricing each "
+            "A looped model (Inkling-2-Mini) in one process plans under off too whenever the plan takes its run, pricing each "
             "looped layer once per pass; an explicit every_n_layers keeps the configured policy. "
             "See agent-docs/training-methods/callbacks.md#gradientcheckpointingplancallback."
         },
