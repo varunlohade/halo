@@ -1,5 +1,9 @@
 """The gradient-checkpointing plan: which text decoder layers a run checkpoints, chosen from one fully checkpointed
-step. Policies replay the same forward, so losses and gradients match full checkpointing on deterministic kernels."""
+step. Policies replay the same forward, so losses and gradients match full checkpointing on deterministic kernels.
+
+A model that loops some of its layers (Inkling-2-Mini) runs a looped layer once per pass, so an unchecked looped layer
+holds one activation set per pass. Its plan prices each layer by its passes and adds layers to the checkpointed set one
+at a time (:func:`looped_candidate_policies`), where an unlooped model picks an ``every_n_layers``."""
 
 from __future__ import annotations
 
@@ -14,6 +18,8 @@ from halo.models.introspection.unwrapping import base_transformers_model
 
 RUN_PLAN_VERSION = 1
 CHECKPOINTING_OFF = 0
+# A looped model's record: its policy is the explicit ``checkpointed_layers``, not an every_n_layers rule.
+PER_LAYER_POLICY = -1
 # Device share a prediction may fill. Dropless EP routing moves the hot rank's receive count from step to
 # step, so an EP group plans with more headroom than its measured step showed.
 DENSE_BUDGET_FRACTION = 0.85
@@ -53,16 +59,21 @@ class PlanContext:
     packed_rows: bool
     multimodal_rows: bool
     ep_group_size: int
-    looped_layers: bool
+    # Each text decoder layer's calls per forward (``layer_passes``), empty for a model that loops nothing.
+    layer_passes: tuple[int, ...] = ()
     fingerprint: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
 class GradientCheckpointingPlan:
+    """``every_n_layers`` is :data:`PER_LAYER_POLICY` on a looped model, whose ``checkpointed_layers`` name the
+    layers."""
+
     every_n_layers: int
     fingerprint: dict[str, Any]
     finished: bool = False
     version: int = RUN_PLAN_VERSION
+    checkpointed_layers: tuple[int, ...] | None = None
 
 
 def refusal_reasons(ctx: PlanContext) -> list[str]:
@@ -100,11 +111,6 @@ def refusal_reasons(ctx: PlanContext) -> list[str]:
         )
     if ctx.multimodal_rows:
         reasons.append("multimodal rows: vision activations do not scale with the measured text shape")
-    if ctx.looped_layers:
-        reasons.append(
-            "the model loops some of its layers (Inkling-2-Mini): an unchecked looped layer keeps one activation set "
-            "per pass, where the plan prices one per layer"
-        )
     return reasons
 
 
@@ -164,6 +170,42 @@ def resolve_policy(step: StepMemory, num_layers: int, budget_bytes: int, floor_i
     raise AssertionError("unreachable: full checkpointing is always a candidate")
 
 
+def is_looped_plan(layer_passes: tuple[int, ...]) -> bool:
+    return any(passes > 1 for passes in layer_passes)
+
+
+def looped_candidate_policies(layer_passes: tuple[int, ...]) -> list[tuple[int, ...]]:
+    """Checkpointed layer sets from least to most recompute, each one layer more than the last: none, then the unlooped
+    layers, then the looped ones, each group in layer order. Every layer call frees about the same activations as it
+    costs in recompute, so the order only sets the step size: one call per unlooped layer, then one per pass."""
+    order = [i for i, p in enumerate(layer_passes) if p == 1] + [i for i, p in enumerate(layer_passes) if p > 1]
+    return [tuple(sorted(order[:count])) for count in range(len(order) + 1)]
+
+
+def predict_looped_peak(step: StepMemory, layer_passes: tuple[int, ...], checkpointed: tuple[int, ...]) -> int:
+    """:func:`predict_peak` with each unchecked layer holding its extra activations once per pass: every pass of a
+    checkpointed looped layer is its own checkpoint frame, so ``layer_recompute_bytes`` (the largest frame's) prices
+    one call."""
+    held = step.layer_recompute_bytes - step.layer_input_bytes
+    kept = set(checkpointed)
+    extra = sum(passes * held for index, passes in enumerate(layer_passes) if index not in kept)
+    head_phase = step.head_phase_peak + extra
+    backward = step.backward_peak + extra - (step.layer_recompute_bytes if not kept else 0)
+    return max(head_phase, backward, step.peak)
+
+
+def resolve_looped_policy(
+    step: StepMemory, layer_passes: tuple[int, ...], budget_bytes: int, floor_index: int = 0
+) -> tuple[tuple[int, ...], int]:
+    """The least-recompute layer set from ``floor_index`` on whose predicted peak fits, with that prediction."""
+    candidates = looped_candidate_policies(layer_passes)
+    for checkpointed in candidates[floor_index:]:
+        predicted = predict_looped_peak(step, layer_passes, checkpointed)
+        if predicted <= budget_bytes or len(checkpointed) == len(layer_passes):
+            return checkpointed, predicted
+    raise AssertionError("unreachable: full checkpointing is always a candidate")
+
+
 def fingerprint_mismatches(saved: dict[str, Any], live: dict[str, Any]) -> list[str]:
     return [
         f"{key}: saved={saved.get(key, '<absent>')!r} live={live.get(key, '<absent>')!r}"
@@ -173,12 +215,25 @@ def fingerprint_mismatches(saved: dict[str, Any], live: dict[str, Any]) -> list[
 
 
 def recompute_floor_index(
-    record: GradientCheckpointingPlan | None, fingerprint: dict[str, Any], num_layers: int
+    record: GradientCheckpointingPlan | None,
+    fingerprint: dict[str, Any],
+    num_layers: int,
+    layer_passes: tuple[int, ...] = (),
 ) -> int:
     """One step more recompute than a plan the previous run ended before finishing on (an OOM, a crash or a
     preemption), so a plan never replays into the same OOM. 0 without a record for these inputs or a finished run."""
     if record is None or record.finished or fingerprint_mismatches(record.fingerprint, fingerprint):
         return 0
+    if is_looped_plan(layer_passes):
+        looped = looped_candidate_policies(layer_passes)
+        named = tuple(record.checkpointed_layers or ())
+        if record.every_n_layers != PER_LAYER_POLICY or named not in looped:
+            raise ValueError(
+                f"The checkpointing plan record names every_n_layers={record.every_n_layers}, checkpointed_layers="
+                f"{record.checkpointed_layers}, not one of the per-layer policies the plan chooses from for this "
+                "looped model."
+            )
+        return min(looped.index(named) + 1, len(looped) - 1)
     policies = candidate_policies(num_layers)
     if record.every_n_layers not in policies:
         raise ValueError(
@@ -199,11 +254,20 @@ def plan_layers(model: torch.nn.Module) -> list[GradientCheckpointingLayer]:
 def apply_checkpointing_policy(model: torch.nn.Module, every_n_layers: int) -> int:
     """Only the flags move, as ``gradient_checkpointing_disable``/``enable`` would replace the installed scoped
     checkpoint function. Returns the count checkpointed."""
+    count = len(plan_layers(model))
+    if every_n_layers == CHECKPOINTING_OFF:
+        return apply_checkpointed_layers(model, ())
+    return apply_checkpointed_layers(model, tuple(range(0, count, every_n_layers)))
+
+
+def apply_checkpointed_layers(model: torch.nn.Module, checkpointed: tuple[int, ...]) -> int:
+    """:func:`apply_checkpointing_policy` for an explicit set of layer indices. Returns the count checkpointed."""
     layers = plan_layers(model)
     if not layers:
         raise RuntimeError(
             f"{type(model).__name__} has no text decoder GradientCheckpointingLayer to set a policy on."
         )
+    kept = set(checkpointed)
     for index, layer in enumerate(layers):
-        layer.gradient_checkpointing = every_n_layers != CHECKPOINTING_OFF and index % every_n_layers == 0
+        layer.gradient_checkpointing = index in kept
     return sum(layer.gradient_checkpointing for layer in layers)

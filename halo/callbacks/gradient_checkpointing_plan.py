@@ -21,21 +21,27 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.hardware import detect_gpu_model
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.gradient_checkpointing_plan import (
+    PER_LAYER_POLICY,
     PLAN_OFF_REMEDY,
     RUN_PLAN_VERSION,
     GradientCheckpointingPlan,
     PlanContext,
     StepMemory,
+    apply_checkpointed_layers,
     apply_checkpointing_policy,
     candidate_policies,
     fingerprint_mismatches,
+    is_looped_plan,
+    looped_candidate_policies,
     plan_budget_bytes,
     plan_layers,
     recompute_floor_index,
+    refusal_reasons,
     reject_unplannable_run,
+    resolve_looped_policy,
     resolve_policy,
 )
-from halo.models.introspection.loops import is_looped
+from halo.models.introspection.loops import is_looped, layer_passes
 from halo.runtime.consensus import (
     DeferredRankFailure,
     barrier_on_exit,
@@ -200,16 +206,24 @@ def _read_gradient_checkpointing_plan(path: str) -> GradientCheckpointingPlan | 
                 f"{path} has record version {raw.get('version')!r}, not {RUN_PLAN_VERSION}: it sets no floor here."
             )
         return None
+    if raw.get("checkpointed_layers") is not None:
+        raw["checkpointed_layers"] = tuple(raw["checkpointed_layers"])
     return GradientCheckpointingPlan(**raw)
 
 
-def restore_recompute_floor(output_dir: str, fingerprint: dict, num_layers: int) -> int:
+def _policy_name(num_layers: int, passes: tuple[int, ...], index: int) -> str:
+    if is_looped_plan(passes):
+        return f"checkpointed_layers={list(looped_candidate_policies(passes)[index])}"
+    return f"every_n_layers={candidate_policies(num_layers)[index]}"
+
+
+def restore_recompute_floor(output_dir: str, fingerprint: dict, num_layers: int, passes: tuple[int, ...] = ()) -> int:
     """COLLECTIVE: the floor index a previous run's record sets on this run's plan. Each rank reads its own node's copy
     and the world takes the highest floor; an unreadable copy raises on every rank."""
     path = os.path.join(output_dir, RUN_PLAN_FILE)
     guard = DeferredRankFailure(f"Reading {path} (delete it on every node to plan without its floor)", ValueError)
     record = guard.run(lambda: _read_gradient_checkpointing_plan(path))
-    floor = guard.run(lambda: recompute_floor_index(record, fingerprint, num_layers))
+    floor = guard.run(lambda: recompute_floor_index(record, fingerprint, num_layers, passes))
     guard.reject()
     world_floor = rank_max([floor])[0]
     if is_global_main_process():
@@ -217,9 +231,9 @@ def restore_recompute_floor(output_dir: str, fingerprint: dict, num_layers: int)
         if world_floor:
             logger.warning(
                 f"A run that left {path} ended before it finished training on its checkpointing plan (an OOM, a "
-                f"crash or a preemption), so this run checkpoints at least one step more: every_n_layers="
-                f"{candidate_policies(num_layers)[world_floor]} or tighter (0 = off, 1 = every layer). Delete the "
-                f"file on every node to plan without that floor."
+                f"crash or a preemption), so this run checkpoints at least one step more: "
+                f"{_policy_name(num_layers, passes, world_floor)} or tighter (every_n_layers 0 = off, 1 = every "
+                f"layer). Delete the file on every node to plan without that floor."
             )
         elif mismatches:
             logger.warning(f"{path} was made for other inputs ({'; '.join(mismatches)}): it sets no floor here.")
@@ -249,7 +263,7 @@ def build_plan_context(
         packed_rows=packed_rows,
         multimodal_rows=multimodal_rows,
         ep_group_size=parallelism_config.ep_group_size,
-        looped_layers=is_looped(model.config),
+        layer_passes=layer_passes(model.config) if is_looped(model.config) else (),
     )
 
 
@@ -322,20 +336,33 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         )
         world = step_memory_across_ranks(reading)
         budget = plan_budget_bytes(world, self.total_device_bytes, self.context.ep_group_size)
-        every_n, predicted = resolve_policy(world, self.context.num_layers, budget, self.floor_index)
-        self.plan = GradientCheckpointingPlan(every_n_layers=every_n, fingerprint=self.context.fingerprint)
-        agree_plan(self.plan)
-        apply_checkpointing_policy(model, every_n)
+        passes = self.context.layer_passes
+        if is_looped_plan(passes):
+            checkpointed, predicted = resolve_looped_policy(world, passes, budget, self.floor_index)
+            self.plan = GradientCheckpointingPlan(
+                every_n_layers=PER_LAYER_POLICY,
+                fingerprint=self.context.fingerprint,
+                checkpointed_layers=checkpointed,
+            )
+            agree_plan(self.plan)
+            apply_checkpointed_layers(model, checkpointed)
+            chosen = f"checkpointed_layers={list(checkpointed)} of {len(passes)} (layer passes {list(passes)})"
+        else:
+            every_n, predicted = resolve_policy(world, self.context.num_layers, budget, self.floor_index)
+            self.plan = GradientCheckpointingPlan(every_n_layers=every_n, fingerprint=self.context.fingerprint)
+            agree_plan(self.plan)
+            apply_checkpointing_policy(model, every_n)
+            chosen = f"every_n_layers={every_n} (0 = off)"
         save_gradient_checkpointing_plan(args.output_dir, self.plan)
         if is_global_main_process():
             gib = 2**30
             floor = (
-                f", floored at every_n_layers={candidate_policies(self.context.num_layers)[self.floor_index]}"
+                f", floored at {_policy_name(self.context.num_layers, passes, self.floor_index)}"
                 if self.floor_index
                 else ""
             )
             logger.info(
-                f"Checkpointing plan at step {state.global_step}: every_n_layers={every_n} (0 = off{floor}), "
+                f"Checkpointing plan at step {state.global_step}: {chosen}{floor}, "
                 f"predicted peak {predicted / gib:.2f} GiB allocated against a {budget / gib:.2f} GiB budget (fully "
                 f"checkpointed: peak {world.peak / gib:.2f} GiB, reserved {world.reserved_peak / gib:.2f} GiB, one "
                 f"layer's activations {world.layer_recompute_bytes / gib:.3f} GiB)."
@@ -383,5 +410,32 @@ def build_gradient_checkpointing_plan_callback(
         "The gradient-checkpointing plan's inputs",
         "gradient_checkpointing_plan: auto plans one policy for every rank; set it to off on a mixed cluster.",
     )
-    floor_index = restore_recompute_floor(training_config.output_dir, fingerprint, context.num_layers)
+    floor_index = restore_recompute_floor(
+        training_config.output_dir, fingerprint, context.num_layers, context.layer_passes
+    )
     return GradientCheckpointingPlanCallback(context, total_device_bytes=total_device_bytes, floor_index=floor_index)
+
+
+def plans_by_default(
+    training_config,
+    model,
+    parallelism_config: ParallelismConfig,
+    trainer_cls: type,
+    *,
+    packed_rows: bool,
+    multimodal_rows: bool,
+) -> bool:
+    """Whether a run left at ``gradient_checkpointing_plan: off`` plans anyway: a looped model (Inkling-2-Mini) on a
+    GPU whose run the plan takes. Its looped layers recompute once per pass, so full checkpointing costs it the most,
+    and the plan keeps the losses and gradients. An explicit ``every_n_layers`` keeps the configured policy."""
+    if not torch.cuda.is_available() or not is_looped(model.config):
+        return False
+    context = build_plan_context(
+        training_config,
+        model,
+        parallelism_config,
+        trainer_cls,
+        packed_rows=packed_rows,
+        multimodal_rows=multimodal_rows,
+    )
+    return not refusal_reasons(context)

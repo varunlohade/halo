@@ -29,6 +29,7 @@ from halo.callbacks.gradient_checkpointing_plan import (
     build_gradient_checkpointing_plan_callback,
     build_plan_context,
     build_plan_fingerprint,
+    plans_by_default,
     restore_recompute_floor,
     save_gradient_checkpointing_plan,
     step_memory_across_ranks,
@@ -41,18 +42,23 @@ from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpoint
 from halo.models.gradient_checkpointing_plan import (
     CHECKPOINTING_OFF,
     DENSE_BUDGET_FRACTION,
+    PER_LAYER_POLICY,
     GradientCheckpointingPlan,
     PlanContext,
     StepMemory,
+    apply_checkpointed_layers,
     apply_checkpointing_policy,
     candidate_policies,
     checkpointed_layer_count,
+    looped_candidate_policies,
     plan_budget_bytes,
     plan_layers,
+    predict_looped_peak,
     predict_peak,
     recompute_floor_index,
     refusal_reasons,
     reject_unplannable_run,
+    resolve_looped_policy,
     resolve_policy,
 )
 from halo.models.moe.router_aux_gradient import install_router_aux_gradient
@@ -383,7 +389,6 @@ _CLEAN = PlanContext(
     packed_rows=True,
     multimodal_rows=False,
     ep_group_size=1,
-    looped_layers=False,
     fingerprint=FINGERPRINT,
 )
 
@@ -401,7 +406,6 @@ _CLEAN = PlanContext(
         {"auto_find_batch_size": True},
         {"packed_rows": False},
         {"multimodal_rows": True},
-        {"looped_layers": True},
     ],
 )
 def test_each_refusal_fires_alone(change):
@@ -678,11 +682,87 @@ def test_run_context_refuses_what_the_config_and_trainer_rule_out(tmp_path):
         "pipeline": build(
             sft(packing=True), parallelism_config=ParallelismConfig(pp_size=2, world_size=4, gpus_per_node=2)
         ),
-        "loops": build(sft(packing=True), model=tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"])),
     }
     for word, context in refused.items():
         reasons = refusal_reasons(context)
         assert len(reasons) == 1 and word in reasons[0], (word, reasons)
+    # A looped model plans, its layers priced by their passes.
+    looped = build(sft(packing=True), model=tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"]))
+    assert refusal_reasons(looped) == [] and max(looped.layer_passes) > 1
+    assert len(looped.layer_passes) == looped.num_layers and clean.layer_passes == ()
+
+
+# Inkling-2-Mini's shape: 24 layers, 6 to 17 run three times per forward.
+MINI_PASSES = (1,) * 6 + (3,) * 12 + (1,) * 6
+
+
+def test_a_looped_model_prices_each_layer_once_per_pass_and_checkpoints_one_layer_at_a_time():
+    step = _memory()  # each unchecked call holds 11 - 1 = 10 more
+    policies = looped_candidate_policies(MINI_PASSES)
+    assert len(policies) == 25 and policies[0] == () and policies[-1] == tuple(range(24))
+    # One layer more each step: the unlooped ones first, then the looped ones, each group in layer order.
+    assert all(len(set(b) - set(a)) == 1 and set(a) < set(b) for a, b in zip(policies, policies[1:], strict=False))
+    assert policies[12] == (0, 1, 2, 3, 4, 5, 18, 19, 20, 21, 22, 23) and policies[13][6] == 6
+    # Off: 48 calls hold 10 each over the head phase (90 + 480); the backward loses one recompute (100 + 480 - 11).
+    assert predict_looped_peak(step, MINI_PASSES, ()) == 570
+    # A looped layer left unchecked costs three calls, an unlooped one a single call.
+    assert predict_looped_peak(step, MINI_PASSES, policies[23]) == max(90 + 30, 100 + 30)
+    assert predict_looped_peak(step, MINI_PASSES, policies[13]) == 100 + 33 * 10
+    assert predict_looped_peak(step, MINI_PASSES, policies[-1]) == 100
+    # A model that loops nothing prices as the every_n_layers rule does.
+    flat = (1,) * LAYERS
+    for k in candidate_policies(LAYERS):
+        layers = () if k == CHECKPOINTING_OFF else tuple(range(0, LAYERS, k))
+        assert predict_looped_peak(step, flat, layers) == predict_peak(step, LAYERS, k), k
+    assert resolve_looped_policy(step, MINI_PASSES, 10**9) == ((), 570)
+    assert resolve_looped_policy(step, MINI_PASSES, 160) == (policies[22], 160)
+    assert resolve_looped_policy(step, MINI_PASSES, 99)[0] == policies[-1]  # nothing lighter fits
+    assert resolve_looped_policy(step, MINI_PASSES, 10**9, floor_index=3)[0] == policies[3]
+
+
+def test_a_looped_record_floors_the_next_launch_one_layer_tighter():
+    policies = looped_candidate_policies(MINI_PASSES)
+    record = GradientCheckpointingPlan(
+        every_n_layers=PER_LAYER_POLICY, fingerprint=FINGERPRINT, checkpointed_layers=policies[5]
+    )
+    assert recompute_floor_index(record, FINGERPRINT, 24, MINI_PASSES) == 6
+    assert recompute_floor_index(dataclasses.replace(record, finished=True), FINGERPRINT, 24, MINI_PASSES) == 0
+    assert (
+        recompute_floor_index(
+            dataclasses.replace(record, checkpointed_layers=policies[-1]), FINGERPRINT, 24, MINI_PASSES
+        )
+        == 24
+    )
+    with pytest.raises(ValueError, match="per-layer policies"):
+        recompute_floor_index(dataclasses.replace(record, every_n_layers=2), FINGERPRINT, 24, MINI_PASSES)
+    with pytest.raises(ValueError, match="per-layer policies"):
+        recompute_floor_index(dataclasses.replace(record, checkpointed_layers=(7,)), FINGERPRINT, 24, MINI_PASSES)
+
+
+def test_a_looped_model_plans_by_default_where_the_plan_takes_its_run(tmp_path):
+    sft = functools.partial(
+        SFTConfig, output_dir=str(tmp_path), bf16=False, use_cpu=True, gradient_checkpointing=True, max_length=SEQ
+    )
+    decide = functools.partial(
+        plans_by_default, parallelism_config=ParallelismConfig(), trainer_cls=_PlainTrainer, multimodal_rows=False
+    )
+    looped = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"])
+    with mock.patch.object(plan_callback.torch.cuda, "is_available", return_value=True):
+        assert decide(sft(packing=True), looped, packed_rows=True)
+        assert not decide(sft(packing=True), _enabled("moe"), packed_rows=True)  # loops nothing
+        assert not decide(sft(packing=True), looped, packed_rows=False)  # a refusal keeps it off, silently
+        explicit = sft(packing=True, gradient_checkpointing_kwargs={"every_n_layers": 1})
+        assert not decide(explicit, looped, packed_rows=True)
+        assert not decide(sft(packing=True, gradient_checkpointing=False), looped, packed_rows=True)
+    assert not decide(sft(packing=True), looped, packed_rows=True)  # no GPU
+
+
+def test_an_explicit_layer_set_moves_only_the_flags():
+    model = _enabled("dense")
+    assert apply_checkpointed_layers(model, (1, 3)) == 2
+    assert [layer.gradient_checkpointing for layer in plan_layers(model)] == [i in (1, 3) for i in range(LAYERS)]
+    assert apply_checkpointing_policy(model, 4) == 2
+    assert [layer.gradient_checkpointing for layer in plan_layers(model)] == [i % 4 == 0 for i in range(LAYERS)]
 
 
 def _callback_worker(rank: int, out_dir: str, budget_case: str):
