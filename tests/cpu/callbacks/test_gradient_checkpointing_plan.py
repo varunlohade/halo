@@ -1078,6 +1078,13 @@ def test_fills_every_row_reads_the_arrow_lengths():
     # A selection keeps the whole table: a shorter unselected row still refuses, never the other way round.
     mixed = rows({"input_ids": [[1] * 4, [1] * 2]}).select([0])
     assert not module._fills_every_row(mixed, config)
+    assert not module._fills_every_row(rows({"input_ids": [[1] * 4, None]}), config)  # a null row refuses
+    # Every rank agrees: one rank's short shard refuses for all.
+    full = rows({"input_ids": [[1] * 4]})
+    with mock.patch.object(module, "rank_min", side_effect=lambda values: [0]) as agreed:
+        assert not module._fills_every_row_across_ranks(full, config)
+    assert agreed.call_args.args == ([1],)
+    assert module._fills_every_row_across_ranks(full, config)
 
 
 if __name__ == "__main__":

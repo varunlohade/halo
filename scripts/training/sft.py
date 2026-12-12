@@ -78,7 +78,7 @@ from halo.models.attention.tree import (
     resolve_tree_plan_options,
 )
 from halo.runtime.collectives import barrier
-from halo.runtime.consensus import agree_probe_across_ranks
+from halo.runtime.consensus import agree_probe_across_ranks, rank_min
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.sft import DistributedSFTTrainer
 from halo.trainers.sft_rules import (
@@ -187,8 +187,14 @@ def _fills_every_row(train_dataset, sft_config) -> bool:
     if "input_ids" not in train_dataset.column_names:
         return False
     lengths = pc.list_value_length(train_dataset.data.column("input_ids"))
-    bounds = pc.min_max(lengths)
+    bounds = pc.min_max(lengths, skip_nulls=False)  # a null row reads as None, which refuses
     return bounds["min"].as_py() == bounds["max"].as_py() == sft_config.max_length
+
+
+def _fills_every_row_across_ranks(train_dataset, sft_config) -> bool:
+    """COLLECTIVE: :func:`_fills_every_row` on every rank's own shard, so a rank whose shard holds a short row refuses
+    for all and no rank waits alone in the plan's next collective."""
+    return bool(rank_min([int(_fills_every_row(train_dataset, sft_config))])[0])
 
 
 def _flat_text_collator(
@@ -523,7 +529,7 @@ def main():
         model,
         context,
         generate_callback=generate_callback,
-        packed_rows=_packs_rows(sft_config, metadata) or _fills_every_row(train_dataset, sft_config),
+        packed_rows=_packs_rows(sft_config, metadata) or _fills_every_row_across_ranks(train_dataset, sft_config),
         multimodal_rows=is_vlm,
     )
     if token_run:
