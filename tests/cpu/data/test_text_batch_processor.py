@@ -95,6 +95,12 @@ def test_a_tokenizer_whose_call_the_backend_does_not_reproduce_keeps_the_row_pat
 
     assert not supports_batch_text_encoding(Infill(tokenizer_object=_byte_level_tokenizer().backend_tokenizer))
 
+    class Remap(PreTrainedTokenizerFast):  # a conversion hook that would remap the ids
+        def _convert_encoding(self, *args, **kwargs):
+            return super()._convert_encoding(*args, **kwargs)
+
+    assert not supports_batch_text_encoding(Remap(tokenizer_object=_byte_level_tokenizer().backend_tokenizer))
+
 
 def test_split_special_tokens_reaches_the_batch_encoder_as_the_call_applies_it():
     tokenizer = _byte_level_tokenizer()

@@ -290,6 +290,7 @@ def build_plan_fingerprint(
         "expert_tp_size": parallelism_config.expert_tp_size,
         "gpu_model": detect_gpu_model(),
         "total_device_bytes": total_device_bytes,
+        "layer_passes": list(layer_passes(model.config)) if is_looped(model.config) else [],
         "torch": torch.__version__,
         "transformers": transformers.__version__,
     }
@@ -396,7 +397,10 @@ def build_gradient_checkpointing_plan_callback(
     )
     reject_unplannable_run(context)
     # The world MIN: one GPU model can report different totals (ECC mode, driver reservations).
-    total_device_bytes = rank_min([torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory])[0]
+    device = torch.cuda.current_device()
+    # A per-process memory fraction caps what the allocator may take, so the plan budgets inside it.
+    capped = torch.cuda.get_device_properties(device).total_memory * torch.cuda.get_per_process_memory_fraction(device)
+    total_device_bytes = rank_min([int(capped)])[0]
     fingerprint = build_plan_fingerprint(
         training_config,
         model,

@@ -79,7 +79,7 @@ from halo.models.attention.tree import (
 )
 from halo.runtime.collectives import barrier
 from halo.runtime.consensus import agree_probe_across_ranks, rank_min
-from halo.runtime.ranks import is_global_main_process
+from halo.runtime.ranks import get_global_world_size, is_global_main_process
 from halo.trainers.sft import DistributedSFTTrainer
 from halo.trainers.sft_rules import (
     reject_unsupported_mtp_options,
@@ -182,7 +182,11 @@ def _packs_rows(sft_config, metadata) -> bool:
 def _fills_every_row(train_dataset, sft_config) -> bool:
     """Every training row holds exactly ``max_length`` tokens, so every micro-batch carries batch x ``max_length``
     tokens, as packed rows do: a corpus chunked to the context length. Read off the Arrow list lengths, not the rows."""
-    if not isinstance(train_dataset, Dataset) or not sft_config.max_length or not len(train_dataset):
+    if not isinstance(train_dataset, Dataset) or not sft_config.max_length:
+        return False
+    # Two full micro-batches per rank at least, so the plan's measured step 2 is a full one, never a short tail.
+    full_steps_rows = 2 * sft_config.per_device_train_batch_size * sft_config.gradient_accumulation_steps
+    if len(train_dataset) < full_steps_rows * get_global_world_size():
         return False
     if "input_ids" not in train_dataset.column_names:
         return False

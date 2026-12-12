@@ -238,14 +238,15 @@ def build_text_row_processor(
 def supports_batch_text_encoding(tokenizer: Any) -> bool:
     """A fast HF tokenizer whose call encodes as :class:`PreTrainedTokenizerFast` does, through a backend with no
     truncation or padding set, so the backend's ``encode_batch_fast`` returns the ids that call does. ``type`` is read,
-    as a proxy that swaps the encoder reports the wrapped class, and a subclass that overrides the call or its
-    ``_encode_plus`` (CodeLlama's infill split) is refused."""
+    as a proxy that swaps the encoder reports the wrapped class, and a subclass that overrides the call, its
+    ``_encode_plus`` (CodeLlama's infill split) or ``_convert_encoding`` (which would remap the ids) is refused."""
     cls = type(tokenizer)
     backend = getattr(tokenizer, "backend_tokenizer", None)
     return (
         issubclass(cls, PreTrainedTokenizerFast)
         and cls.__call__ is PreTrainedTokenizerFast.__call__
         and cls._encode_plus is PreTrainedTokenizerFast._encode_plus
+        and cls._convert_encoding is PreTrainedTokenizerFast._convert_encoding
         and backend is not None
         and backend.truncation is None
         and backend.padding is None
@@ -267,11 +268,13 @@ def build_text_batch_processor(
     ``TOKENIZERS_PARALLELISM``. ``attention_mask=False`` leaves out the all-ones mask packing drops."""
     eos_id = tokenizer.eos_token_id
     add_eos = append_eos and eos_id is not None
+    # Read here, so the map's cache key holds it: it decides how a special token's text in a row encodes.
+    split_special_tokens = tokenizer.split_special_tokens
 
     def process_batch(batch: dict[str, list]) -> dict[str, list]:
         backend = tokenizer.backend_tokenizer
         # The call sets it from the tokenizer on every encode; a worker's unpickled backend has lost it.
-        backend.encode_special_tokens = tokenizer.split_special_tokens
+        backend.encode_special_tokens = split_special_tokens
 
         def encode(texts: list[str]) -> list[list[int]]:
             return [encoding.ids for encoding in backend.encode_batch_fast(texts, add_special_tokens=False)]

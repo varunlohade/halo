@@ -884,6 +884,9 @@ def _builder_worker(rank: int, out_dir: str, case: str):
         mock.patch.object(torch.cuda, "is_available", return_value=True),
         mock.patch.object(torch.cuda, "current_device", return_value=0),
         mock.patch.object(torch.cuda, "get_device_properties", return_value=SimpleNamespace(total_memory=total)),
+        mock.patch.object(
+            torch.cuda, "get_per_process_memory_fraction", return_value=0.5 if case == "capped" else 1.0
+        ),
         mock.patch.object(plan_callback, "detect_gpu_model", return_value=gpu_model),
     ):
         try:
@@ -907,13 +910,13 @@ def _builder_worker(rank: int, out_dir: str, case: str):
         json.dump(outcome, f)
 
 
-@pytest.mark.parametrize("case", ["agreed", "mixed_memory", "mixed_model", "unpacked"])
+@pytest.mark.parametrize("case", ["agreed", "mixed_memory", "mixed_model", "unpacked", "capped"])
 def test_the_builder_agrees_one_plan_input_across_ranks_and_floors_on_an_unfinished_record(tmp_path, case):
     run_gloo_ranks(_builder_worker, 2, str(tmp_path), case)
     results = [json.loads((tmp_path / f"rank{rank}.json").read_text()) for rank in range(2)]
-    if case in ("agreed", "mixed_memory"):
-        # Every rank budgets on the smallest device, so one plan fits them all.
-        smallest = 2**34 - (2**30 if case == "mixed_memory" else 0)
+    if case in ("agreed", "mixed_memory", "capped"):
+        # Every rank budgets on the smallest device, so one plan fits them all; a memory fraction caps the device.
+        smallest = {"agreed": 2**34, "mixed_memory": 2**34 - 2**30, "capped": 2**33}[case]
         for outcome in results:
             assert outcome["floor"] == 0 and outcome["layers"] == LAYERS
             assert outcome["total_device_bytes"] == [smallest, smallest]
@@ -1059,29 +1062,41 @@ def test_sft_hands_the_plan_the_rows_its_collator_builds(tmp_path, yaml_body, pr
 def test_sft_counts_rows_that_all_fill_max_length_as_uniform(tmp_path):
     """Rows chunked to exactly the context length carry batch x max_length tokens every micro-batch, as packed rows do."""
     full = Dataset.from_dict({"input_ids": [[1] * SEQ, [2] * SEQ]})
-    captured = _sft_main_rows(tmp_path, "", preprocessed_packed=False, train_rows=full)
+    captured = _sft_main_rows(tmp_path, "per_device_train_batch_size: 1\n", preprocessed_packed=False, train_rows=full)
     assert captured == {"packed_rows": True, "multimodal_rows": False}
     short = Dataset.from_dict({"input_ids": [[1] * SEQ, [2] * (SEQ - 1)]})
-    assert _sft_main_rows(tmp_path, "", preprocessed_packed=False, train_rows=short)["packed_rows"] is False
+    assert (
+        _sft_main_rows(tmp_path, "per_device_train_batch_size: 1\n", preprocessed_packed=False, train_rows=short)[
+            "packed_rows"
+        ]
+        is False
+    )
 
 
 def test_fills_every_row_reads_the_arrow_lengths():
     module = load_script_module("scripts/training/sft.py", "halo_test_sft_fills_every_row")
-    config = SimpleNamespace(max_length=4)
+    config = SimpleNamespace(max_length=4, per_device_train_batch_size=1, gradient_accumulation_steps=1)
     rows = Dataset.from_dict
     assert module._fills_every_row(rows({"input_ids": [[1] * 4, [2] * 4]}), config)
     assert not module._fills_every_row(rows({"input_ids": [[1] * 4, [1] * 9]}), config)  # a longer row
     assert not module._fills_every_row(rows({"input_ids": [[1] * 4, [1] * 3]}), config)
     assert not module._fills_every_row(rows({"input_ids": []}), config)
     assert not module._fills_every_row(rows({"prompt": ["a"]}), config)
-    assert not module._fills_every_row(rows({"input_ids": [[1] * 4]}), SimpleNamespace(max_length=None))
+    assert not module._fills_every_row(
+        rows({"input_ids": [[1] * 4, [1] * 4]}), SimpleNamespace(max_length=None, per_device_train_batch_size=1)
+    )
+    # Fewer rows than two full micro-batches: step 2 could measure a short tail.
+    assert not module._fills_every_row(rows({"input_ids": [[1] * 4]}), config)
+    batch2 = SimpleNamespace(max_length=4, per_device_train_batch_size=2, gradient_accumulation_steps=1)
+    assert not module._fills_every_row(rows({"input_ids": [[1] * 4] * 3}), batch2)
+    assert module._fills_every_row(rows({"input_ids": [[1] * 4] * 4}), batch2)
     # A contiguous selection slices the table; a scattered one keeps the whole table under an indices mapping, so a
     # shorter unselected row still refuses: never the other way round.
     assert module._fills_every_row(rows({"input_ids": [[1] * 4, [1] * 2]}).select([0]), config)
     assert not module._fills_every_row(rows({"input_ids": [[1] * 4, [1] * 2, [1] * 4]}).select([0, 2]), config)
     assert not module._fills_every_row(rows({"input_ids": [[1] * 4, None]}), config)  # a null row refuses
     # Every rank agrees: one rank's short shard refuses for all.
-    full = rows({"input_ids": [[1] * 4]})
+    full = rows({"input_ids": [[1] * 4, [1] * 4]})
     with mock.patch.object(module, "rank_min", side_effect=lambda values: [0]) as agreed:
         assert not module._fills_every_row_across_ranks(full, config)
     assert agreed.call_args.args == ([1],)
