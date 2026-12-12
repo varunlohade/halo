@@ -2,6 +2,7 @@
 
 import functools
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import numpy as np
@@ -226,3 +227,62 @@ def build_text_row_processor(
         return {"input_ids": ids, "attention_mask": [1] * len(ids)}
 
     return process_row
+
+
+# Documents per encode call a thread takes: small enough to spread a batch over every thread, large enough that the
+# call's own overhead stays small.
+TEXT_ENCODE_CHUNK_ROWS = 256
+
+
+def batch_encodes_text(tokenizer: Any) -> bool:
+    """A tokenizer whose own ``__call__`` encodes through a ``tokenizers`` backend with no truncation or padding set,
+    so the backend's ``encode_batch_fast`` returns the ids that call does: a fast HF tokenizer, not a proxy that
+    swaps the encoder (``type`` is read, as a proxy reports the wrapped class)."""
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    return (
+        type(tokenizer).__module__.startswith("transformers.")
+        and backend is not None
+        and hasattr(backend, "encode_batch_fast")
+        and backend.truncation is None
+        and backend.padding is None
+    )
+
+
+def build_text_batch_processor(
+    tokenizer: PreTrainedTokenizer,
+    max_length: int,
+    threads: int,
+    text_field: str = "text",
+    append_eos: bool = True,
+    truncate: bool = True,
+    attention_mask: bool = True,
+) -> Callable[[dict[str, list]], dict[str, list]]:
+    """Batched :func:`build_text_row_processor` for a tokenizer :func:`batch_encodes_text` takes: it drops the rows the
+    row processor rejects (no ``str`` text, or an empty one) instead of returning rejection rows, and encodes the rest
+    with the backend's ``encode_batch_fast`` on ``threads`` threads in this process. The encoder releases the GIL, so
+    the threads run in parallel without ``TOKENIZERS_PARALLELISM``, and without the per-worker process and tokenizer
+    copy a ``num_proc`` map pays. ``attention_mask=False`` leaves out the all-ones mask packing drops."""
+    eos_id = tokenizer.eos_token_id
+    add_eos = append_eos and eos_id is not None
+    cap = max_length - 1 if add_eos else max_length
+    backend = tokenizer.backend_tokenizer
+
+    def encode(texts: list[str]) -> list[list[int]]:
+        return [encoding.ids for encoding in backend.encode_batch_fast(texts, add_special_tokens=False)]
+
+    def process_batch(batch: dict[str, list]) -> dict[str, list]:
+        texts = [text for text in batch[text_field] if isinstance(text, str) and text]
+        chunks = [texts[i : i + TEXT_ENCODE_CHUNK_ROWS] for i in range(0, len(texts), TEXT_ENCODE_CHUNK_ROWS)]
+        with ThreadPoolExecutor(max(1, min(threads, len(chunks)))) as pool:
+            rows = [ids for part in pool.map(encode, chunks) for ids in part]
+        if truncate:
+            rows = [ids[:cap] for ids in rows]
+        if add_eos:
+            for ids in rows:
+                ids.append(eos_id)
+        out = {"input_ids": rows}
+        if attention_mask:
+            out["attention_mask"] = [[1] * len(ids) for ids in rows]
+        return out
+
+    return process_batch

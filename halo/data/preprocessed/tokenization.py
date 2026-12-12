@@ -24,7 +24,13 @@ from halo.data.completion_spans import (
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
 from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
-from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor, text_render_kwargs
+from halo.data.pipeline.text_rows import (
+    batch_encodes_text,
+    build_chat_row_processor,
+    build_text_batch_processor,
+    build_text_row_processor,
+    text_render_kwargs,
+)
 from halo.data.pipeline.vlm_rows import build_vlm_history
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
@@ -121,8 +127,21 @@ def _drop_rejected_rows(
         desc=f"filtering {split_name}",
         num_proc=resolve_map_num_proc(config.num_proc),
     )
-    filtered_len = len(tokenized)
+    _check_kept_rows(original_len, len(tokenized), config, split_name, stage=stage, cause=cause, context=context)
+    return tokenized
 
+
+def _check_kept_rows(
+    original_len: int,
+    filtered_len: int,
+    config: PreprocessingConfig,
+    split_name: str,
+    *,
+    stage: str,
+    cause: str,
+    context: str,
+) -> None:
+    """Refuses a split that lost every row, and reports the rows it lost."""
     if original_len > 0 and filtered_len == 0:
         raise ValueError(
             f"Every example in the '{split_name}' split was dropped during {stage} "
@@ -131,7 +150,6 @@ def _drop_rejected_rows(
         )
 
     report_rejected_rows(original_len, filtered_len, context)
-    return tokenized
 
 
 def _reject_fully_masked_labels(tokenized: Dataset, split_name: str) -> None:
@@ -232,27 +250,70 @@ def tokenize_dataset(
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
 
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
+    if config.mode == "text" and config.tokenizer_backend == "hf" and batch_encodes_text(tokenizer):
+        tokenized = _tokenize_text_in_process(dataset, tokenizer, config, split_name)
+    else:
+        tokenized = coordinated_map(
+            dataset,
+            _row_processor(config, tokenizer, eos_token_ids),
+            desc=f"tokenizing {split_name}",
+            num_proc=resolve_map_num_proc(config.num_proc),
+            # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
+            remove_columns=list(dataset.column_names),
+        )
+        tokenized = _drop_rejected_rows(
+            tokenized,
+            config,
+            split_name,
+            stage="tokenization",
+            cause=(
+                "a wrong field name (check conversation_field / text_field) or an "
+                "assistant_message_template that does not match the rendered assistant turn"
+            ),
+            context=f"tokenization of '{split_name}' (rows over max_length={config.max_length})",
+        )
+    tokenized = _bake_labels(tokenized, tokenizer, config, split_name, eos_token_ids)
+    _reject_fully_masked_labels(tokenized, split_name)
+    return tokenized
+
+
+# Rows per batch of the in-process text map: each batch is spread over the threads in chunks.
+_TEXT_BATCH_ROWS = 16384
+
+
+def _tokenize_text_in_process(
+    dataset: Dataset, tokenizer: PreTrainedTokenizer, config: PreprocessingConfig, split_name: str
+) -> Dataset:
+    """Raw text on a fast HF tokenizer: one in-process batched map that encodes on ``num_proc`` threads and drops the
+    rejected rows itself, the same ids, order and rejections as the row map and its filter, in one pass. A packed bake
+    leaves out the attention mask its packing drops."""
+    original_len = len(dataset)
     tokenized = coordinated_map(
         dataset,
-        _row_processor(config, tokenizer, eos_token_ids),
+        build_text_batch_processor(
+            tokenizer=tokenizer,
+            max_length=config.max_length,
+            threads=resolve_map_num_proc(config.num_proc),
+            text_field=config.text_field,
+            append_eos=config.append_eos,
+            truncate=not config.pack_sequences,
+            attention_mask=not config.pack_sequences,
+        ),
         desc=f"tokenizing {split_name}",
-        num_proc=resolve_map_num_proc(config.num_proc),
-        # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
+        num_proc=1,
+        batched=True,
+        batch_size=_TEXT_BATCH_ROWS,
         remove_columns=list(dataset.column_names),
     )
-    tokenized = _drop_rejected_rows(
-        tokenized,
+    _check_kept_rows(
+        original_len,
+        len(tokenized),
         config,
         split_name,
         stage="tokenization",
-        cause=(
-            "a wrong field name (check conversation_field / text_field) or an "
-            "assistant_message_template that does not match the rendered assistant turn"
-        ),
-        context=f"tokenization of '{split_name}' (rows over max_length={config.max_length})",
+        cause="a wrong field name (check text_field)",
+        context=f"tokenization of '{split_name}' (empty or non-text rows)",
     )
-    tokenized = _bake_labels(tokenized, tokenizer, config, split_name, eos_token_ids)
-    _reject_fully_masked_labels(tokenized, split_name)
     return tokenized
 
 
