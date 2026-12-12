@@ -125,7 +125,7 @@ def test_tokenize_dataset_takes_the_in_process_path_with_the_row_paths_rows(monk
     )
     fast = tokenize_dataset(dataset, tokenizer, config)
     with monkeypatch.context() as patched:
-        patched.setattr(tokenization, "batch_encodes_text", lambda _tokenizer: False)
+        patched.setattr(tokenization, "supports_batch_text_encoding", lambda _tokenizer: False)
         slow = tokenize_dataset(dataset, tokenizer, config)
     row = build_text_row_processor(tokenizer, max_length=24, truncate=not pack)
     expected = [out["input_ids"] for out in (row({"text": text}) for text in dataset["text"]) if is_valid_example(out)]
