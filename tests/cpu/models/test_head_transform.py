@@ -445,5 +445,24 @@ def test_only_a_frozen_plain_head_on_a_gpu_takes_the_padded_rows():
     assert torch.equal(head_transform.head_logits(head, cpu_hidden), head(cpu_hidden))
 
 
+def test_the_output_embedding_off_the_row_alignment_gets_the_padded_forward():
+    class Tiny(torch.nn.Module):
+        def __init__(self, rows):
+            super().__init__()
+            self.lm_head = torch.nn.Linear(16, rows, bias=False)
+
+        def get_output_embeddings(self):
+            return self.lm_head
+
+    model = Tiny(37)
+    hidden = torch.randn(3, 16)
+    plain = model.lm_head(hidden)
+    assert head_transform.install_row_padded_head(model)
+    assert "forward" in vars(model.lm_head) and torch.equal(model.lm_head(hidden), plain)  # off a GPU: plain
+    assert not head_transform.install_row_padded_head(model)  # installed once
+    assert not head_transform.install_row_padded_head(Tiny(40))  # on the alignment
+    assert torch.equal(head_transform.head_logits(model.lm_head, hidden), plain)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
