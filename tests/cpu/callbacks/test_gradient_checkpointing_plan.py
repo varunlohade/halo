@@ -1095,7 +1095,7 @@ def test_fills_every_row_reads_the_arrow_lengths():
     assert module._fills_every_row(rows({"input_ids": [[1] * 4] * 4}), batch2)
     # A contiguous selection slices the table; a scattered one keeps the whole table under an indices mapping, so a
     # shorter unselected row still refuses: never the other way round.
-    assert module._fills_every_row(rows({"input_ids": [[1] * 4, [1] * 2]}).select([0]), config)
+    assert module._fills_every_row(rows({"input_ids": [[1] * 4, [1] * 4, [1] * 2]}).select([0, 1]), config)
     assert not module._fills_every_row(rows({"input_ids": [[1] * 4, [1] * 2, [1] * 4]}).select([0, 2]), config)
     assert not module._fills_every_row(rows({"input_ids": [[1] * 4, None]}), config)  # a null row refuses
     # Every rank agrees: one rank's short shard refuses for all.
