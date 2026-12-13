@@ -6,7 +6,7 @@
 - Model: thinkingmachines/Inkling-2-Mini
 - Category (optimization tracks): sft-step-time
 - Reference row (optimization tracks): inkling2-mini-sft-lora-1gpu
-- Best-use tracks: none
+- Best-use tracks: lovable (demo: https://scrollstory-checkpoint-studio.lovable.app)
 - Team lead: @varunlohade
 - Branch of the public fork that holds the final code: work-inkling-clean
 
