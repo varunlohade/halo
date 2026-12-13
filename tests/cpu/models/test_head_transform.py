@@ -403,5 +403,42 @@ def test_the_sweep_refuses_a_family_whose_declaration_is_removed(monkeypatch):
         _ForwardParityHarness()._chunked_logps_impl(model, input_ids, attention_mask, _COMPLETION, _BATCH, False)
 
 
+@pytest.mark.parametrize("trained", [False, True])
+@pytest.mark.parametrize("bias", [False, True])
+def test_a_head_off_the_row_alignment_scores_the_same_on_padded_rows(trained, bias):
+    """The padded GEMM ``head_logits`` runs on a GPU: the same logits, input gradient and head gradients."""
+    torch.manual_seed(0)
+    head = torch.nn.Linear(64, 37, bias=bias).double().requires_grad_(trained)
+    hidden = torch.randn(5, 64, dtype=torch.float64, requires_grad=True)
+    pad = -37 % head_transform.HEAD_ROW_ALIGNMENT
+    padded_bias = None if head.bias is None else torch.nn.functional.pad(head.bias, (0, pad))
+    padded = torch.nn.functional.linear(hidden, head_transform._row_padded_weight(head.weight, pad), padded_bias)
+    logits = padded[..., :37]
+    assert padded.shape[-1] % head_transform.HEAD_ROW_ALIGNMENT == 0
+    assert torch.equal(logits, head(hidden))
+    weights = torch.randn(5, 37, dtype=torch.float64)
+    (logits * weights).sum().backward()
+    padded_grads = [hidden.grad] + ([p.grad for p in head.parameters()] if trained else [])
+    hidden.grad = None
+    head.zero_grad(set_to_none=True)
+    (head(hidden) * weights).sum().backward()
+    plain_grads = [hidden.grad] + ([p.grad for p in head.parameters()] if trained else [])
+    for got, want in zip(padded_grads, plain_grads, strict=True):
+        assert got.shape == want.shape and torch.allclose(got, want, rtol=0, atol=1e-12)
+    if not trained:  # a frozen head keeps one padded copy until its weight changes
+        first = head_transform._row_padded_weight(head.weight, pad)
+        assert head_transform._row_padded_weight(head.weight, pad) is first
+        with torch.no_grad():
+            head.weight.add_(1.0)
+        assert head_transform._row_padded_weight(head.weight, pad) is not first
+
+
+def test_head_logits_runs_the_plain_head_off_a_gpu_and_on_aligned_rows():
+    hidden = torch.randn(3, 16)
+    for rows in (37, 40):
+        head = torch.nn.Linear(16, rows, bias=False)
+        assert torch.equal(head_transform.head_logits(head, hidden), head(hidden))
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

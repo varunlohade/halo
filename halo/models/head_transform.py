@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from transformers.modeling_outputs import BaseModelOutputWithPast
 
 from halo.models.introspection.config_access import get_config_field, text_config
@@ -15,6 +16,37 @@ from halo.models.introspection.model_classes import transformers_model_class
 from halo.models.introspection.module_tree import hidden_state_backbone, module_path
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.subclass_registry import build_class_claim_map
+
+# cuBLAS takes its aligned kernels only on a GEMM whose output rows are a multiple of this: off it, a bf16 head runs an
+# SM80 align-2 kernel about 2.5x slower on Hopper.
+HEAD_ROW_ALIGNMENT = 8
+# The attribute a frozen head weight keeps its zero-padded copy under, with the weight version it was taken at.
+_PADDED_HEAD_ATTR = "_halo_row_padded_head"
+
+
+def _row_padded_weight(weight: torch.Tensor, pad: int) -> torch.Tensor:
+    """``weight`` with ``pad`` zero rows below: built in the graph for a trained head, so its gradient reaches the
+    weight, and kept for a frozen one until the weight changes."""
+    if weight.requires_grad:
+        return F.pad(weight, (0, 0, 0, pad))
+    cached = getattr(weight, _PADDED_HEAD_ATTR, None)
+    if cached is not None and cached[0] == (weight.data_ptr(), weight._version, pad):
+        return cached[1]
+    padded = F.pad(weight.detach(), (0, 0, 0, pad))
+    setattr(weight, _PADDED_HEAD_ATTR, ((weight.data_ptr(), weight._version, pad), padded))
+    return padded
+
+
+def head_logits(head: nn.Module, hidden: torch.Tensor) -> torch.Tensor:
+    """``head(hidden)``, with a plain ``nn.Linear`` head on a GPU whose row count is no multiple of
+    :data:`HEAD_ROW_ALIGNMENT` run on zero-padded rows and cut back: the same logits (the extra rows only widen the
+    output), and the cut's backward feeds the padded rows a zero gradient, so the input gradient sums the same terms."""
+    weight = getattr(head, "weight", None)
+    pad = 0 if weight is None else -weight.shape[0] % HEAD_ROW_ALIGNMENT
+    if not pad or not hidden.is_cuda or type(head).forward is not nn.Linear.forward:
+        return head(hidden)
+    bias = None if head.bias is None else F.pad(head.bias, (0, pad))
+    return F.linear(hidden, _row_padded_weight(weight, pad), bias)[..., : weight.shape[0]]
 
 
 @dataclass(frozen=True)
@@ -36,7 +68,7 @@ class HeadTransform:
 
     def project(self, head: nn.Module, hidden: torch.Tensor) -> torch.Tensor:
         """Logits of ``hidden``."""
-        logits = head(self.scale_hidden(hidden))
+        logits = head_logits(head, self.scale_hidden(hidden))
         if self.vocab_size is not None:
             logits = logits[..., : self.vocab_size]
         return self.scale_logits(logits)
