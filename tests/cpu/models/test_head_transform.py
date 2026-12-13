@@ -426,6 +426,10 @@ def test_a_frozen_head_off_the_row_alignment_scores_the_same_on_padded_rows(bias
     assert head_transform._row_padded_weight(head.weight, pad) is not first
 
 
+class _ShardedTensor(torch.Tensor):
+    """Stands in for a sharded weight class such as DTensor."""
+
+
 def test_only_a_frozen_plain_head_on_a_gpu_takes_the_padded_rows():
     head = torch.nn.Linear(16, 37, bias=False).requires_grad_(False)
     hidden = mock.Mock(is_cuda=True)
@@ -436,6 +440,9 @@ def test_only_a_frozen_plain_head_on_a_gpu_takes_the_padded_rows():
     hooked = torch.nn.Linear(16, 37).requires_grad_(False)
     hooked.register_forward_hook(lambda *args: None)
     assert head_transform._pads_head_rows(hooked, hidden) == 0
+    sharded = torch.nn.Linear(16, 37, bias=False)
+    sharded.weight = torch.nn.Parameter(torch.zeros(37, 16).as_subclass(_ShardedTensor), requires_grad=False)
+    assert head_transform._pads_head_rows(sharded, hidden) == 0  # a sharded weight subclass runs plainly
     planned = torch.nn.Linear(16, 37).requires_grad_(False)
     planned.forward = lambda x: x  # an instance forward, as tensor-parallel planning installs: run it, never pad
     assert head_transform.head_logits(planned, hidden) is hidden
@@ -457,10 +464,12 @@ def test_the_output_embedding_off_the_row_alignment_gets_the_padded_forward():
     model = Tiny(37)
     hidden = torch.randn(3, 16)
     plain = model.lm_head(hidden)
-    assert head_transform.install_row_padded_head(model)
+    assert not head_transform.install_row_padded_head(model, single_process=False)
+    assert "forward" not in vars(model.lm_head)
+    assert head_transform.install_row_padded_head(model, single_process=True)
     assert "forward" in vars(model.lm_head) and torch.equal(model.lm_head(hidden), plain)  # off a GPU: plain
-    assert not head_transform.install_row_padded_head(model)  # installed once
-    assert not head_transform.install_row_padded_head(Tiny(40))  # on the alignment
+    assert not head_transform.install_row_padded_head(model, single_process=True)  # installed once
+    assert not head_transform.install_row_padded_head(Tiny(40), single_process=True)  # on the alignment
     assert torch.equal(head_transform.head_logits(model.lm_head, hidden), plain)
 
 

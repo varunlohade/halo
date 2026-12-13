@@ -19,7 +19,7 @@ from halo.models.introspection.config_access import text_config
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers, embedding_module
 from halo.models.kernel_warmups import warm_registered_kernels
 from halo.models.moe.family_specs import MODELOPT_QUANT_METHOD
-from halo.runtime.ranks import is_global_main_process
+from halo.runtime.ranks import get_global_world_size, is_global_main_process
 
 logger = logging.getLogger(__name__)
 
@@ -139,4 +139,4 @@ def finalize_loaded_model(
     attach_external_tables(model, weights_dir, checkpoint_name)
     warm_registered_kernels(model)
     warm_fla_l2norm(model)
-    install_row_padded_head(model)
+    install_row_padded_head(model, single_process=get_global_world_size() == 1)

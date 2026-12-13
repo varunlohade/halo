@@ -10,7 +10,6 @@ from dataclasses import dataclass
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.distributed.tensor import DTensor
 from transformers.modeling_outputs import BaseModelOutputWithPast
 
 from halo.models.introspection.config_access import get_config_field, text_config
@@ -45,17 +44,19 @@ def padded_head_logits(head: nn.Linear, hidden: torch.Tensor, pad: int) -> torch
 
 
 def _pads_head_rows(head: nn.Module, hidden: torch.Tensor) -> int:
-    """The zero rows a padded head adds, or 0 to run it plainly: only a frozen ``nn.Linear`` with no hooks or sharded
-    weight, in one process on a GPU, outside inference mode (whose tensors a later training forward could not save) and
-    off the row alignment."""
+    """The zero rows a padded head adds, or 0 to run it plainly: only a frozen ``nn.Linear`` with no hooks whose weight
+    is a plain dense tensor (not a sharded subclass), on a GPU, outside inference mode (whose tensors a later training
+    forward could not save) and off the row alignment."""
     weight = getattr(head, "weight", None)
     if weight is None or not hidden.is_cuda or torch.is_inference_mode_enabled():
         return 0
     if head._forward_hooks or head._forward_pre_hooks or nn.modules.module._global_forward_hooks:
         return 0
-    if weight.requires_grad or (head.bias is not None and head.bias.requires_grad) or isinstance(weight, DTensor):
-        return 0
-    if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+    if (
+        weight.requires_grad
+        or (head.bias is not None and head.bias.requires_grad)
+        or type(weight.data) is not torch.Tensor
+    ):
         return 0
     return -weight.shape[0] % HEAD_ROW_ALIGNMENT
 
@@ -73,19 +74,22 @@ def _row_padded_forward(head: nn.Linear, hidden: torch.Tensor) -> torch.Tensor:
     return padded_head_logits(head, hidden, pad) if pad else F.linear(hidden, head.weight, head.bias)
 
 
-def install_row_padded_head(model: nn.Module) -> bool:
-    """Give the output embedding, when it is a plain ``nn.Linear`` off the row alignment, a forward that runs it on
+def install_row_padded_head(model: nn.Module, *, single_process: bool) -> bool:
+    """Give the output embedding of a ``single_process`` run, when it is a plain ``nn.Linear`` off the row alignment, a
+    forward that runs it on
     zero-padded rows whenever :func:`_pads_head_rows` takes the call and as ``nn.Linear`` otherwise, so a family whose
     own forward calls ``lm_head`` gets the aligned GEMMs too. Decided per call, as adapters freeze the head after the
     load. Returns whether it installed."""
+    if not single_process:
+        return False
     base = base_transformers_model(model)
     accessor = getattr(base, "get_output_embeddings", None)
-    head = accessor() if callable(accessor) else None
-    if not isinstance(head, nn.Linear) or type(head).forward is not nn.Linear.forward or "forward" in vars(head):
+    linear = accessor() if callable(accessor) else None
+    if not isinstance(linear, nn.Linear) or type(linear).forward is not nn.Linear.forward or "forward" in vars(linear):
         return False
-    if not head.weight.shape[0] % HEAD_ROW_ALIGNMENT:
+    if not linear.weight.shape[0] % HEAD_ROW_ALIGNMENT:
         return False
-    head.forward = functools.partial(_row_padded_forward, head)
+    linear.forward = functools.partial(_row_padded_forward, linear)
     return True
 
 
