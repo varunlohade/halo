@@ -171,6 +171,15 @@ def _cast_to_field_type(name: str, raw: str, annotation, field_type) -> Any:
     return raw
 
 
+def resolve_unset_checkpointing_plan(parsed: tuple) -> None:
+    """An unset ``gradient_checkpointing_plan`` reads ``off`` once ``gradient_checkpointing`` is off, so every rule that
+    names the setting sees the value the run uses; with checkpointing on it stays unset for the model to decide."""
+    checkpointing = any(getattr(obj, "gradient_checkpointing", False) for obj in parsed)
+    for obj in parsed:
+        if getattr(obj, "gradient_checkpointing_plan", "unset") is None and not checkpointing:
+            obj.gradient_checkpointing_plan = "off"
+
+
 class HaloArgumentParser(HfArgumentParser):
     def __init__(self, *args, **kwargs):
         kwargs.setdefault("conflict_handler", "resolve")
@@ -232,7 +241,9 @@ class HaloArgumentParser(HfArgumentParser):
                         f"string {value!r}. YAML 1.2 booleans are unquoted true/false — the 1.1 "
                         f"spellings yes/no/on/off parse as (truthy) strings."
                     )
-        return super().parse_dict(values, allow_extra_keys=allow_extra_keys)
+        parsed = super().parse_dict(values, allow_extra_keys=allow_extra_keys)
+        resolve_unset_checkpointing_plan(parsed)
+        return parsed
 
     def _merge_cli_overrides(self, values: dict[str, Any], other_args: list[str]) -> dict[str, Any]:
         overrides: dict[str, str] = {}

@@ -42,7 +42,14 @@ def _sft_config(tmp_path, **fields) -> SFTConfig:
 
 
 def _head_only_clean(**fields) -> dict:
-    return {"mtp_loss_weight": 1.0, "mtp_train_scope": "head_only", "mtp_min_acceptance_gain": None, **fields}
+    # As the parser resolves an unset plan once checkpointing is off, which head_only requires.
+    return {
+        "mtp_loss_weight": 1.0,
+        "mtp_train_scope": "head_only",
+        "mtp_min_acceptance_gain": None,
+        "gradient_checkpointing_plan": "off",
+        **fields,
+    }
 
 
 @pytest.fixture(scope="module")

@@ -35,6 +35,7 @@ from halo.callbacks.gradient_checkpointing_plan import (
     uses_gradient_checkpointing_plan,
 )
 from halo.checkpoint.format import RUN_PLAN_FILE
+from halo.configs.parser import resolve_unset_checkpointing_plan
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.entrypoints import script as script_entry
 from halo.entrypoints.script import ScriptContext, configure_balancing_and_build_callbacks
@@ -775,13 +776,13 @@ def test_a_looped_model_plans_by_default_where_the_plan_takes_its_run(tmp_path):
 
 def test_an_unset_plan_reads_off_once_checkpointing_is_off_and_stays_unset_otherwise():
     args, off = SimpleNamespace(gradient_checkpointing_plan=None), SimpleNamespace(gradient_checkpointing=False)
-    script_entry.resolve_unset_checkpointing_plan((args, off))
+    resolve_unset_checkpointing_plan((args, off))
     assert args.gradient_checkpointing_plan == "off"
     args, on = SimpleNamespace(gradient_checkpointing_plan=None), SimpleNamespace(gradient_checkpointing=True)
-    script_entry.resolve_unset_checkpointing_plan((args, on))
+    resolve_unset_checkpointing_plan((args, on))
     assert args.gradient_checkpointing_plan is None
     explicit = SimpleNamespace(gradient_checkpointing_plan="auto")
-    script_entry.resolve_unset_checkpointing_plan((explicit, off))
+    resolve_unset_checkpointing_plan((explicit, off))
     assert explicit.gradient_checkpointing_plan == "auto"
 
 
