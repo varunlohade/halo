@@ -762,7 +762,8 @@ def test_a_looped_model_plans_by_default_where_the_plan_takes_its_run(tmp_path):
         assert not decide(sft(packing=True, gradient_checkpointing=False), looped, packed_rows=True)
         with mock.patch.object(plan_callback, "get_global_world_size", return_value=2):
             assert not decide(sft(packing=True), looped, packed_rows=True)  # one process only
-    assert not decide(sft(packing=True), looped, packed_rows=True)  # no GPU
+    with mock.patch.object(plan_callback.torch.cuda, "is_available", return_value=False):
+        assert not decide(sft(packing=True), looped, packed_rows=True)  # no GPU
     assert uses_gradient_checkpointing_plan("auto", None, None, None, None, packed_rows=False, multimodal_rows=False)
 
 
@@ -954,6 +955,8 @@ def test_the_script_hands_the_plan_the_rows_its_caller_names():
         mock.patch.object(script_entry, "configure_moe_balancing", return_value="none"),
         mock.patch.object(script_entry, "build_run_callbacks", side_effect=lambda *_args, **_kwargs: []),
         mock.patch.object(script_entry, "build_gradient_checkpointing_plan_callback", return_value="plan") as build,
+        # The default-on path reads the model only on a GPU; this stub model is no model.
+        mock.patch("halo.callbacks.gradient_checkpointing_plan.torch.cuda.is_available", return_value=False),
     ):
         args = SimpleNamespace(gradient_checkpointing_plan="auto")
         assert configure_balancing_and_build_callbacks(

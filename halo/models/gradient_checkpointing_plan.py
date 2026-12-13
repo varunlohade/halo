@@ -1,9 +1,6 @@
 """The gradient-checkpointing plan: which text decoder layers a run checkpoints, chosen from one fully checkpointed
-step. Policies replay the same forward, so losses and gradients match full checkpointing on deterministic kernels.
-
-A model that loops some of its layers (Inkling-2-Mini) runs a looped layer once per pass, so an unchecked looped layer
-holds one activation set per pass. Its plan prices each layer by its passes and adds layers to the checkpointed set one
-at a time (:func:`looped_candidate_policies`), where an unlooped model picks an ``every_n_layers``."""
+step. Policies replay the same forward, so losses and gradients match full checkpointing on deterministic kernels. A
+looped model's plan prices each layer by its passes and picks per-layer policies (:func:`looped_candidate_policies`)."""
 
 from __future__ import annotations
 

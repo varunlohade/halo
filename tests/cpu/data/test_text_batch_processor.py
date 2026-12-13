@@ -140,3 +140,7 @@ def test_tokenize_dataset_takes_the_in_process_path_with_the_row_paths_rows(monk
     assert "attention_mask" in slow.column_names
     with pytest.raises(ValueError, match="Every example in the 'train' split was dropped"):
         tokenize_dataset(Dataset.from_dict({"text": ["", ""]}), tokenizer, config)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
