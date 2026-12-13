@@ -437,8 +437,8 @@ def test_only_a_frozen_plain_head_on_a_gpu_takes_the_padded_rows():
     hooked.register_forward_hook(lambda *args: None)
     assert head_transform._pads_head_rows(hooked, hidden) == 0
     planned = torch.nn.Linear(16, 37).requires_grad_(False)
-    planned.forward = lambda x: x  # an instance forward, as tensor-parallel planning installs
-    assert head_transform._pads_head_rows(planned, hidden) == 0
+    planned.forward = lambda x: x  # an instance forward, as tensor-parallel planning installs: run it, never pad
+    assert head_transform.head_logits(planned, hidden) is hidden
     with torch.inference_mode():
         assert head_transform._pads_head_rows(head, hidden) == 0
     cpu_hidden = torch.randn(3, 16)
