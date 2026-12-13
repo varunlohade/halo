@@ -567,7 +567,7 @@ So in the three forms timed, the two dimensions of the weight have to be multipl
 
 > In Halo: kernels whose `K` or `N` follows the data round it to a multiple of 8 ([Flash Attention → Masked matmul attention](../optimization/flash-attention.md#masked-matmul-attention)). Row lengths are left unpadded. On one run padding them to a multiple of 8 did not pay: it read 4% slower for 0.043% more tokens (recorded on Halo 1.2.0, a full fine-tune of gpt-oss-20b with its experts over 2 GPUs, 3 replicas and unpacked rows of about 7,950 tokens).
 
-A model head whose vocabulary is no multiple of 8 hits the `N` case at every step: Inkling 2's `lm_head` has 200,058 rows. `head_logits` (`halo/models/head_transform.py`) runs such a plain `nn.Linear` head on rows zero-padded to a multiple of 8 and cuts the logits back, so the logits are bitwise the same and the padded rows take a zero gradient. On one H200 at 1,024 to 16,384 tokens the forward and the input-gradient GEMMs each ran 2.5 to 2.9 times faster, on Hopper's kernels where the unpadded head ran an SM80 align-2 kernel.
+A model head whose vocabulary is no multiple of 8 hits the `N` case at every step: Inkling 2's `lm_head` has 200,058 rows. `head_logits` (`halo/models/head_transform.py`) runs such a head, when it is a frozen plain `nn.Linear` in one process, on rows zero-padded to a multiple of 8 and cuts the logits back, so the logits are bitwise the same and the padded rows take a zero gradient. On one H200 at 1,024 to 16,384 tokens the forward and the input-gradient GEMMs each ran 2.5 to 2.9 times faster, on Hopper's kernels where the unpadded head ran an SM80 align-2 kernel.
 
 #### Rows per expert in an MoE layer
 

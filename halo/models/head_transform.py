@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.distributed.tensor import DTensor
 from transformers.modeling_outputs import BaseModelOutputWithPast
 
 from halo.models.introspection.config_access import get_config_field, text_config
@@ -20,33 +21,51 @@ from halo.subclass_registry import build_class_claim_map
 # cuBLAS takes its aligned kernels only on a GEMM whose output rows are a multiple of this: off it, a bf16 head runs an
 # SM80 align-2 kernel about 2.5x slower on Hopper.
 HEAD_ROW_ALIGNMENT = 8
-# The attribute a frozen head weight keeps its zero-padded copy under, with the weight version it was taken at.
+# The attribute a frozen head weight keeps its zero-padded copy under, with the weight state it was taken at.
 _PADDED_HEAD_ATTR = "_halo_row_padded_head"
 
 
 def _row_padded_weight(weight: torch.Tensor, pad: int) -> torch.Tensor:
-    """``weight`` with ``pad`` zero rows below: built in the graph for a trained head, so its gradient reaches the
-    weight, and kept for a frozen one until the weight changes."""
-    if weight.requires_grad:
-        return F.pad(weight, (0, 0, 0, pad))
+    """The frozen ``weight`` with ``pad`` zero rows below, kept until the weight's storage or version changes."""
+    key = (weight.data_ptr(), weight._version, pad)
     cached = getattr(weight, _PADDED_HEAD_ATTR, None)
-    if cached is not None and cached[0] == (weight.data_ptr(), weight._version, pad):
+    if cached is not None and cached[0] == key:
         return cached[1]
     padded = F.pad(weight.detach(), (0, 0, 0, pad))
-    setattr(weight, _PADDED_HEAD_ATTR, ((weight.data_ptr(), weight._version, pad), padded))
+    setattr(weight, _PADDED_HEAD_ATTR, (key, padded))
     return padded
 
 
-def head_logits(head: nn.Module, hidden: torch.Tensor) -> torch.Tensor:
-    """``head(hidden)``, with a plain ``nn.Linear`` head on a GPU whose row count is no multiple of
-    :data:`HEAD_ROW_ALIGNMENT` run on zero-padded rows and cut back: the same logits (the extra rows only widen the
-    output), and the cut's backward feeds the padded rows a zero gradient, so the input gradient sums the same terms."""
+def padded_head_logits(head: nn.Linear, hidden: torch.Tensor, pad: int) -> torch.Tensor:
+    """``head(hidden)`` computed on ``pad`` zero rows below the frozen weight and cut back: the extra rows only widen
+    the output, and the cut's backward feeds them a zero gradient, so the logits and the input gradient match."""
+    bias = None if head.bias is None else F.pad(head.bias.detach(), (0, pad))
+    return F.linear(hidden, _row_padded_weight(head.weight, pad), bias)[..., : head.weight.shape[0]]
+
+
+def _pads_head_rows(head: nn.Module, hidden: torch.Tensor) -> int:
+    """The zero rows :func:`head_logits` adds, or 0 to run ``head`` as it is: only a frozen plain ``nn.Linear`` with no
+    instance forward, hooks or sharded weight, in one process on a GPU, outside inference mode (whose tensors a later
+    training forward could not save) and off the row alignment."""
     weight = getattr(head, "weight", None)
-    pad = 0 if weight is None else -weight.shape[0] % HEAD_ROW_ALIGNMENT
-    if not pad or not hidden.is_cuda or type(head).forward is not nn.Linear.forward:
-        return head(hidden)
-    bias = None if head.bias is None else F.pad(head.bias, (0, pad))
-    return F.linear(hidden, _row_padded_weight(weight, pad), bias)[..., : weight.shape[0]]
+    if weight is None or not hidden.is_cuda or torch.is_inference_mode_enabled():
+        return 0
+    if type(head).forward is not nn.Linear.forward or "forward" in vars(head):
+        return 0
+    if head._forward_hooks or head._forward_pre_hooks or nn.modules.module._global_forward_hooks:
+        return 0
+    if weight.requires_grad or (head.bias is not None and head.bias.requires_grad) or isinstance(weight, DTensor):
+        return 0
+    if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+        return 0
+    return -weight.shape[0] % HEAD_ROW_ALIGNMENT
+
+
+def head_logits(head: nn.Module, hidden: torch.Tensor) -> torch.Tensor:
+    """``head(hidden)``; a head :func:`_pads_head_rows` takes runs on zero-padded rows (:func:`padded_head_logits`),
+    so cuBLAS takes its aligned kernels."""
+    pad = _pads_head_rows(head, hidden)
+    return padded_head_logits(head, hidden, pad) if pad else head(hidden)
 
 
 @dataclass(frozen=True)

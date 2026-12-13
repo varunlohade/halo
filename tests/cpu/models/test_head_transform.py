@@ -2,6 +2,8 @@
 """The head-path transform contract. Chunked log-probs and the last pipeline stage compute logits from the last hidden
 state, so a family whose forward transforms that path is silently scored wrong unless the path applies it too."""
 
+from unittest import mock
+
 import pytest
 import torch
 import transformers
@@ -403,41 +405,44 @@ def test_the_sweep_refuses_a_family_whose_declaration_is_removed(monkeypatch):
         _ForwardParityHarness()._chunked_logps_impl(model, input_ids, attention_mask, _COMPLETION, _BATCH, False)
 
 
-@pytest.mark.parametrize("trained", [False, True])
 @pytest.mark.parametrize("bias", [False, True])
-def test_a_head_off_the_row_alignment_scores_the_same_on_padded_rows(trained, bias):
-    """The padded GEMM ``head_logits`` runs on a GPU: the same logits, input gradient and head gradients."""
+def test_a_frozen_head_off_the_row_alignment_scores_the_same_on_padded_rows(bias):
+    """The padded GEMM ``head_logits`` runs on a GPU: the same logits and input gradient, and one kept copy."""
     torch.manual_seed(0)
-    head = torch.nn.Linear(64, 37, bias=bias).double().requires_grad_(trained)
+    head = torch.nn.Linear(64, 37, bias=bias).double().requires_grad_(False)
     hidden = torch.randn(5, 64, dtype=torch.float64, requires_grad=True)
     pad = -37 % head_transform.HEAD_ROW_ALIGNMENT
-    padded_bias = None if head.bias is None else torch.nn.functional.pad(head.bias, (0, pad))
-    padded = torch.nn.functional.linear(hidden, head_transform._row_padded_weight(head.weight, pad), padded_bias)
-    logits = padded[..., :37]
-    assert padded.shape[-1] % head_transform.HEAD_ROW_ALIGNMENT == 0
+    logits = head_transform.padded_head_logits(head, hidden, pad)
     assert torch.equal(logits, head(hidden))
     weights = torch.randn(5, 37, dtype=torch.float64)
     (logits * weights).sum().backward()
-    padded_grads = [hidden.grad] + ([p.grad for p in head.parameters()] if trained else [])
-    hidden.grad = None
-    head.zero_grad(set_to_none=True)
+    padded_grad, hidden.grad = hidden.grad, None
     (head(hidden) * weights).sum().backward()
-    plain_grads = [hidden.grad] + ([p.grad for p in head.parameters()] if trained else [])
-    for got, want in zip(padded_grads, plain_grads, strict=True):
-        assert got.shape == want.shape and torch.allclose(got, want, rtol=0, atol=1e-12)
-    if not trained:  # a frozen head keeps one padded copy until its weight changes
-        first = head_transform._row_padded_weight(head.weight, pad)
-        assert head_transform._row_padded_weight(head.weight, pad) is first
-        with torch.no_grad():
-            head.weight.add_(1.0)
-        assert head_transform._row_padded_weight(head.weight, pad) is not first
+    assert torch.allclose(padded_grad, hidden.grad, rtol=0, atol=1e-12)
+    first = head_transform._row_padded_weight(head.weight, pad)
+    assert head_transform._row_padded_weight(head.weight, pad) is first
+    with torch.no_grad():
+        head.weight.add_(1.0)
+    assert head_transform._row_padded_weight(head.weight, pad) is not first
 
 
-def test_head_logits_runs_the_plain_head_off_a_gpu_and_on_aligned_rows():
-    hidden = torch.randn(3, 16)
-    for rows in (37, 40):
-        head = torch.nn.Linear(16, rows, bias=False)
-        assert torch.equal(head_transform.head_logits(head, hidden), head(hidden))
+def test_only_a_frozen_plain_head_on_a_gpu_takes_the_padded_rows():
+    head = torch.nn.Linear(16, 37, bias=False).requires_grad_(False)
+    hidden = mock.Mock(is_cuda=True)
+    assert head_transform._pads_head_rows(head, hidden) == 3
+    assert head_transform._pads_head_rows(head, mock.Mock(is_cuda=False)) == 0
+    assert head_transform._pads_head_rows(torch.nn.Linear(16, 40).requires_grad_(False), hidden) == 0
+    assert head_transform._pads_head_rows(torch.nn.Linear(16, 37), hidden) == 0  # a trained head
+    hooked = torch.nn.Linear(16, 37).requires_grad_(False)
+    hooked.register_forward_hook(lambda *args: None)
+    assert head_transform._pads_head_rows(hooked, hidden) == 0
+    planned = torch.nn.Linear(16, 37).requires_grad_(False)
+    planned.forward = lambda x: x  # an instance forward, as tensor-parallel planning installs
+    assert head_transform._pads_head_rows(planned, hidden) == 0
+    with torch.inference_mode():
+        assert head_transform._pads_head_rows(head, hidden) == 0
+    cpu_hidden = torch.randn(3, 16)
+    assert torch.equal(head_transform.head_logits(head, cpu_hidden), head(cpu_hidden))
 
 
 if __name__ == "__main__":
