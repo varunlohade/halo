@@ -89,6 +89,15 @@ def _enable_flash_determinism_from_args(parsed: Sequence[Any]) -> None:
         enable_flash_attention_deterministic()
 
 
+def resolve_unset_checkpointing_plan(parsed: tuple) -> None:
+    """An unset ``gradient_checkpointing_plan`` reads ``off`` once ``gradient_checkpointing`` is off, so every rule that
+    names the setting sees the value the run uses; with checkpointing on it stays unset for the model to decide."""
+    checkpointing = any(getattr(obj, "gradient_checkpointing", False) for obj in parsed)
+    for obj in parsed:
+        if getattr(obj, "gradient_checkpointing_plan", "unset") is None and not checkpointing:
+            obj.gradient_checkpointing_plan = "off"
+
+
 def parse_script_args(*dataclass_types: type) -> Any:
     """COLLECTIVE: parse into ``dataclass_types``, returned in order (the instance alone for one type), and tee the
     console into ``output_dir``. The process group comes up before any dataclass is built: constructing a
@@ -106,6 +115,7 @@ def parse_script_args(*dataclass_types: type) -> Any:
         # Rank 0's expansion: a per-rank datetime.now() can straddle a second, teeing each node's run.log elsewhere.
         values["output_dir"] = broadcast_from_rank0(expand_strftime_directives(values["output_dir"]))
     output = parser.parse_dict(values)
+    resolve_unset_checkpointing_plan(output)
     _reject_ddp_timeout(output)
     _enable_flash_determinism_from_args(output)
     install_log_tee(

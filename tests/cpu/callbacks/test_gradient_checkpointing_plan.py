@@ -747,7 +747,7 @@ def test_a_looped_model_plans_by_default_where_the_plan_takes_its_run(tmp_path):
     )
     decide = functools.partial(
         uses_gradient_checkpointing_plan,
-        "off",
+        None,
         parallelism_config=ParallelismConfig(),
         trainer_cls=_PlainTrainer,
         multimodal_rows=False,
@@ -765,6 +765,24 @@ def test_a_looped_model_plans_by_default_where_the_plan_takes_its_run(tmp_path):
     with mock.patch.object(plan_callback.torch.cuda, "is_available", return_value=False):
         assert not decide(sft(packing=True), looped, packed_rows=True)  # no GPU
     assert uses_gradient_checkpointing_plan("auto", None, None, None, None, packed_rows=False, multimodal_rows=False)
+    # An explicit choice wins over the looped default, a GPU or not.
+    with mock.patch.object(plan_callback.torch.cuda, "is_available", return_value=True):
+        explicit_off = functools.partial(
+            uses_gradient_checkpointing_plan, "off", parallelism_config=ParallelismConfig(), trainer_cls=_PlainTrainer
+        )
+        assert not explicit_off(sft(packing=True), looped, packed_rows=True, multimodal_rows=False)
+
+
+def test_an_unset_plan_reads_off_once_checkpointing_is_off_and_stays_unset_otherwise():
+    args, off = SimpleNamespace(gradient_checkpointing_plan=None), SimpleNamespace(gradient_checkpointing=False)
+    script_entry.resolve_unset_checkpointing_plan((args, off))
+    assert args.gradient_checkpointing_plan == "off"
+    args, on = SimpleNamespace(gradient_checkpointing_plan=None), SimpleNamespace(gradient_checkpointing=True)
+    script_entry.resolve_unset_checkpointing_plan((args, on))
+    assert args.gradient_checkpointing_plan is None
+    explicit = SimpleNamespace(gradient_checkpointing_plan="auto")
+    script_entry.resolve_unset_checkpointing_plan((explicit, off))
+    assert explicit.gradient_checkpointing_plan == "auto"
 
 
 def test_an_explicit_layer_set_moves_only_the_flags():
@@ -967,6 +985,8 @@ def test_the_script_hands_the_plan_the_rows_its_caller_names():
         configure_balancing_and_build_callbacks(args, "config", "model", context)
         assert build.call_args.kwargs == {"packed_rows": False, "multimodal_rows": False}
         args.gradient_checkpointing_plan = "off"
+        assert configure_balancing_and_build_callbacks(args, "config", "model", context) == []
+        args.gradient_checkpointing_plan = None  # unset, off a GPU: no plan
         assert configure_balancing_and_build_callbacks(args, "config", "model", context) == []
         assert build.call_count == 2
 
