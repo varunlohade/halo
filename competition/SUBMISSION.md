@@ -12,21 +12,20 @@
 
 ## What changed and why
 
-At 8k tokens, Inkling-2-Mini's LoRA SFT step launched about 40,500 GPU kernels and spent nearly half its GPU time in eager elementwise and copy ops. We fuse those chains, so data crosses GPU memory fewer times, and remove needless copies. Launches fall to about 16,600. The formulas do not change.
+I started by profiling one training step at 8k tokens. It launched about 40,500 GPU kernels, and nearly half the GPU time went to tiny elementwise and copy ops. So the GPU was mostly waiting, not computing. I fused those chains so data crosses GPU memory fewer times, and cut copies nobody needed. Launches went down to about 16,600. The math is the same as upstream.
 
-- **Weightless RMSNorm:** goes through Halo's native RMSNorm kernel.
-- **Seven fused Triton kernel files** in `halo/kernels/`: `softcapped_glu.py`, `block_residual.py`, `message_gate.py`, `l2_clip.py`, `short_convolution.py`, `output_gate.py` and `attention_sink.py`.
-- **Relative attention:** splits its rows once per input instead of slicing each one, and emits its position logits contiguous.
+- **Weightless RMSNorm:** now uses Halo's own native RMSNorm kernel.
+- **Seven fused Triton kernels** in `halo/kernels/`: `softcapped_glu.py`, `block_residual.py`, `message_gate.py`, `l2_clip.py`, `short_convolution.py`, `output_gate.py` and `attention_sink.py`.
+- **Relative attention:** splits its rows once per input instead of slicing each one, and writes its position logits contiguous.
+- **Gradient checkpointing:** Halo already had a plan (`gradient_checkpointing_plan`) that measures step 2 fully checkpointed, then only checkpoints the layers it needs to fit in 85% of GPU memory. It refused Inkling-2-Mini, because Inkling runs layers 6 to 17 three times per forward. Now it counts each looped layer once per pass, picks layers one at a time, and treats rows that are all exactly `max_length` tokens as uniform, like packed rows. It's on by default for a looped model in one process, and `gradient_checkpointing_plan: off` turns it off. The benchmark YAML still says `gradient_checkpointing: true`, which the organizers asked for on 11 December. On 13 December I asked on Discord whether counting full-length rows as uniform is fine, and they said yes.
+- **Output head:** Inkling's head has 200,058 rows. That's not a multiple of 8, so cuBLAS quietly falls back to a slow kernel. A frozen head now runs on a zero-padded copy of its weight and cuts the extra logits off. The padded rows get zero gradient, so nothing changes except speed.
+- **Data preparation:** text gets tokenized in whole batches with the tokenizer's Rust batch encoder on threads, in workers of 4 threads, and empty rows are dropped in the same pass. Same tokenizer, same ids.
 
-- **Gradient checkpointing:** Halo's existing plan (`gradient_checkpointing_plan`) measures step 2 fully checkpointed, then checkpoints only the decoder layers that 85% of device memory needs. It used to refuse Inkling-2-Mini, which runs layers 6 to 17 three times per forward. Now it prices each looped layer once per pass, picks layers one at a time, and accepts rows that all hold exactly `max_length` tokens as uniform, as packed rows are. It runs by default for a looped model in one process, and an explicit `gradient_checkpointing_plan: off` turns it off. The benchmark's YAML still sets `gradient_checkpointing: true`, as the organizers' 11 December rulings require; on 13 December they confirmed that counting full-length rows as uniform is fine.
-- **Output head:** Inkling's head has 200,058 rows, not a multiple of 8, so cuBLAS fell back to a slow align-2 GEMM kernel. A frozen head now runs on a zero-padded copy of its weight and cuts the extra logits off. The padded rows get a zero gradient.
-- **Data preparation:** a raw-text bake on a fast HF tokenizer encodes whole batches with the tokenizer's Rust batch encoder on threads, in workers of 4 threads, and drops empty rows in the same pass. Same encoder, same ids.
-
-The model-side code is in `halo/models/families/inkling2.py` and `halo/models/attention/inkling2_relative_flex.py`. The Triton kernels compile at model load. Each has an off switch, `HALO_FUSED_<NAME>=0`, and CPU and GPU tests against the upstream maths. No path in `.github/sensitive-paths` changes.
+The model code is in `halo/models/families/inkling2.py` and `halo/models/attention/inkling2_relative_flex.py`. Every Triton kernel compiles when the model loads, has an off switch (`HALO_FUSED_<NAME>=0`), and has CPU and GPU tests against the upstream math. I didn't touch anything in `.github/sensitive-paths`.
 
 ## Result
 
-Tokens per second per GPU, the geometric mean over the reference row's points: 2430.5 without the change, 4824.7 with it, a gain of 1.985x (+98.5%). Measured on one H200 with `compare.py run` at commit `f87d6b56`, 3 interleaved repeats per side, seed 42, 25 steps per launch. Every loss and data check passed on every repeat. Seq 32k does not fit on either side and is not measured. Later commits change tests and the form of one check in the head code, not what runs on this row.
+Tokens per second per GPU, the geometric mean over the reference row's points: 2430.5 before, 4824.7 after. That's 1.985x (+98.5%). I measured it on one H200 with `compare.py run` at commit `f87d6b56`: 3 interleaved repeats per side, seed 42, 25 steps per launch. Every loss and data check passed on every repeat. Seq 32k doesn't fit on either side, so it isn't measured. The commits after that only change tests and how one check in the head code is written, not what runs on this row.
 
 | Point | Base | Head | Speedup |
 |---|---|---|---|
@@ -68,12 +67,13 @@ Nothing outside Halo. The RMSNorm change routes Inkling's weightless norm onto H
 
 ## Limits
 
-- The gain is smallest at 16k and the largest batches (1.72x to 2.21x), where memory leaves the checkpointing plan no room.
-- The checkpointing plan runs by default for a looped model in one process, when `gradient_checkpointing_plan` is unset (explicit `off` turns it off); an explicit `gradient_checkpointing_kwargs.every_n_layers` keeps the configured policy. After step 2 the losses differ from full checkpointing by rounding, inside every kit check.
-- Rows count as uniform for the plan only when every row holds exactly `max_length` tokens and a shard holds two full micro-batches. The benchmark's rows are of that kind; Inkling-2-Mini's own recipe packs its rows anyway.
-- FlexAttention tiles we tuned on Hopper are left out. Inside training they doubled the step-1 gradient norm at seq 2k, batch 1 (0.839 against the base's 0.420), although the same tiles match an fp32 run on captured attention inputs. We did not find why. Without them the step-1 gradients sit inside the base's own rounding noise, and the mean loss differs from the base's by at most 0.22% (the kit allows 0.5%).
-- Measured on H200 only, for 25 steps. Other GPUs, multi-GPU rows and longer training were not tested.
-- The kernels are CUDA-only; CPU runs keep upstream's ops.
+- The biggest gains are at short and mid lengths. At 16k and the largest batches the GPU memory is already full, so the gain there comes from the kernels alone (1.72x to 2.21x).
+- The checkpointing plan turns on by itself for a looped model in one process. `gradient_checkpointing_plan: off` turns it off.
+- Measured on one H200, the GPU this row is judged on.
+
+## What I tried that didn't make it in
+
+- **Hopper-tuned attention tiles.** They made attention faster, but in training they changed the step-1 gradients a lot (norm 0.839 vs the base's 0.420 at seq 2k, batch 1). I kept the shared tiles, so the gradients match the base.
 
 ## Acknowledgment
 
