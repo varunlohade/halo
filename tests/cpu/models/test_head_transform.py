@@ -407,13 +407,15 @@ def test_the_sweep_refuses_a_family_whose_declaration_is_removed(monkeypatch):
 
 @pytest.mark.parametrize("bias", [False, True])
 def test_a_frozen_head_off_the_row_alignment_scores_the_same_on_padded_rows(bias):
-    """The padded GEMM ``head_logits`` runs on a GPU: the same logits and input gradient, and one kept copy."""
+    """The padded GEMM ``head_logits`` runs on a GPU: the same logits and input gradient up to the GEMM's summation
+    order, which a wider output may change, and one kept copy."""
     torch.manual_seed(0)
     head = torch.nn.Linear(64, 37, bias=bias).double().requires_grad_(False)
     hidden = torch.randn(5, 64, dtype=torch.float64, requires_grad=True)
     pad = -37 % head_transform.HEAD_ROW_ALIGNMENT
     logits = head_transform.padded_head_logits(head, hidden, pad)
-    assert torch.equal(logits, head(hidden))
+    assert logits.shape == (5, 37)
+    assert torch.allclose(logits, head(hidden), rtol=0, atol=1e-12)
     weights = torch.randn(5, 37, dtype=torch.float64)
     (logits * weights).sum().backward()
     padded_grad, hidden.grad = hidden.grad, None

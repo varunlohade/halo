@@ -302,7 +302,7 @@ def test_the_same_options_stay_open_on_a_joint_run(tmp_path, qwen_config):
 
 
 def test_a_gated_head_only_run_with_an_eval_split_passes(tmp_path, qwen_config):
-    args = _args(mtp_loss_weight=1.0, mtp_train_scope="head_only")
+    args = _args(mtp_loss_weight=1.0, mtp_train_scope="head_only", gradient_checkpointing_plan="off")
     assert args.mtp_min_acceptance_gain == 0.0
     sft_config = _sft_config(tmp_path, gradient_checkpointing=False, eval_strategy="steps", eval_steps=10)
     _reject(args, sft_config, qwen_config)
